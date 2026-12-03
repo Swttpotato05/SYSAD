@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Site blocked by SYSAD</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="blocked.js" defer></script>
+</head>
+<body class="block-page">
+  <main class="block-card" aria-labelledby="block-title">
+    <header class="block-header">
+      <span class="block-badge">Blocked by browser policy</span>
+      <span class="block-rule-status" id="rule-status"></span>
+    </header>
+    <h1 id="block-title">403 Forbidden: Content Denied</h1>
+    <p class="block-summary">The SYSAD Web Filter blocked access to this destination under campus web policy.</p>
+
+    <dl class="block-details">
+      <div><dt>Attempted Destination</dt><dd id="hostname">Unavailable</dd></div>
+      <div><dt>Violation Category</dt><dd id="category">Checking…</dd></div>
+      <div><dt>Signed-in Account</dt><dd id="account">Unavailable</dd></div>
+      <div><dt>Browser Rule Enforced</dt><dd id="rule">Unavailable</dd></div>
+      <div><dt>Governing Policy</dt><dd>Campus Acceptable Use Policy § 4.2</dd></div>
+      <div><dt>Client IP Address</dt><dd id="client-ip">Unavailable</dd></div>
+      <div><dt>Security Incident ID</dt><dd id="incident-id">Pending</dd></div>
+    </dl>
+
+    <p class="block-notice"><strong>Security Notice:</strong> <span id="incident" role="status">Recording this block in SYSAD…</span></p>
+
+    <footer class="block-footer">
+      <a class="block-return" href="http://127.0.0.1:8000/">Return to Student Portal</a>
+      <span>SYSAD Web Filter</span>
+    </footer>
+  </main>
+</body>
+</html>

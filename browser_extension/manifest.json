@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "SYSAD Web Filter",
+  "version": "1.1.5",
+  "description": "Applies SYSAD's active web rules to this browser profile.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvIUMw23YOliRDRsVi/Axtds2bsVfQPiLNVz/ActwZ5/XqVzmJ8zfOsTX0j7RKOyKxxzQ78QZpF8z9F/wWo7GtPKBMqAyFma/n2QtOkCHcp3pT6FxTolGOlojoblSJRKE1Wj66tDpmCxFRBEqqZ8WirjqCKfI64fp/JNFD0rJIx+2mMlgvM1m+flrR0xC1+ItV+UQGeJb+6toYM3mPKIyQNhdDhsfesXuzhDOe/3AB6oMVWf9gifr0WwPF3MHNZ7yEKjD7rn7mn/UKokDj/V74+1EHcojRRo+hp6ngkDoZZEKLC4/kekZA/UAayPFiRYpK7a/CrqKtWHPsYFmp3qfmwIDAQAB",
+  "permissions": ["alarms", "declarativeNetRequestWithHostAccess", "storage"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "background": {"service_worker": "background.js"},
+  "content_scripts": [{
+    "matches": ["http://127.0.0.1/*", "http://localhost/*"],
+    "js": ["portal-sync.js"],
+    "run_at": "document_start"
+  }],
+  "action": {"default_title": "SYSAD Web Filter", "default_popup": "popup.html"},
+  "web_accessible_resources": [
+    {"resources": ["blocked.html"], "matches": ["http://*/*", "https://*/*"]}
+  ]
+}

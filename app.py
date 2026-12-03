@@ -10,55 +10,186 @@ Implements the 4 processes from the SYSAD Data Flow Diagram and guarantees all
   6. Optimized IT Operations (Server configuration & Firewall rule management)
 """
 
+import ast
+import errno
+import http.client
 import http.server
 import html
+import hashlib
+import hmac
+import ipaddress
 import json
+import math
 import os
 import re
+import secrets
+import select
 import shutil
 import socket
 import sqlite3
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
 import uuid
-import random
+import webbrowser
 from datetime import datetime, timedelta
+from contextlib import closing
+from pathlib import Path
+
+try:
+    import psutil
+except ImportError:
+    psutil = None
 
 from database import (
+    SUPPORTED_ROLES,
+    ensure_password_reset_table,
+    ensure_session_location,
     USER_ROLES_DB_PATH,
     AUDIT_TICKET_DB_PATH,
     BACKUP_DIR,
     get_db_connection,
     hash_password,
     init_databases,
-    log_audit_event
+    log_audit_event,
+    remove_retired_faculty_role
 )
 
 PORT = 8000
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+PORTAL_INSTANCE = hashlib.sha256(os.path.normcase(os.path.realpath(USER_ROLES_DB_PATH)).encode("utf-8")).hexdigest()
+STAFF_ROLES = ("Administrator", "IT Staff")
+PASSWORD_RESET_EXPIRY_MINUTES = 15
+PASSWORD_RESET_MAX_ATTEMPTS = 5
+TELEMETRY_HEARTBEAT_TIMEOUT_SECONDS = 25
+TELEMETRY_AUDIT_ACTOR = "Telemetry Agent"
+TELEMETRY_AUDIT_ROLE = "System"
+BROWSER_EXTENSION_ID = "eklgbldlbkchcdljfonghpjdhpbpmbad"
+BROWSER_EXTENSION_ORIGIN = f"chrome-extension://{BROWSER_EXTENSION_ID}"
+BROWSER_RULES_PATH = "/api/browser-extension/rules"
+BROWSER_BLOCK_PATH = "/api/browser-extension/blocked"
+BROWSER_EXTENSION_HEADERS = {
+    "Access-Control-Allow-Origin": BROWSER_EXTENSION_ORIGIN,
+    "Access-Control-Allow-Credentials": "true",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, X-SYSAD-Extension",
+    "Cache-Control": "no-store",
+    "Vary": "Origin",
+}
+RUNTIME_SETTINGS = {
+    "session_timeout_minutes": (1, 1440, "Lifetime in minutes for newly issued sessions"),
+    "credential_rotation_days": (1, 3650, "Maximum password age in days"),
+    "max_failed_logins": (1, 100, "Failed sign-ins before an administrator must reactivate the account"),
+}
+READ_PERMISSIONS = {
+    "/api/rbac/roles": "can_manage_users",
+    "/api/rbac/user-permissions": "can_manage_users",
+    "/api/directory/users": "can_manage_users",
+    "/api/monitoring/telemetry": "can_view_telemetry",
+    "/api/monitoring/alerts": "can_view_telemetry",
+    "/api/monitoring/permission-audit-trail": "can_view_audit_logs",
+    "/api/monitoring/audit-logs": "can_view_audit_logs",
+    "/api/operations/firewall": "can_manage_firewall",
+    "/api/operations/server-config": "can_manage_firewall",
+    "/api/network/forbidden-urls": "can_manage_firewall",
+}
+WRITE_PERMISSIONS = {
+    "/api/directory/issue-password-reset": "can_manage_users",
+    "/api/directory/provision": "can_manage_users",
+    "/api/directory/batch-onboard": "can_manage_users",
+    "/api/directory/lifecycle-status": "can_manage_users",
+    "/api/directory/approve-student": "can_manage_users",
+    "/api/directory/reject-student": "can_manage_users",
+    "/api/directory/auto-cleanup": "can_manage_users",
+    "/api/directory/delete-user": "can_manage_users",
+    "/api/security/enforce-credential-rotation": "can_manage_users",
+    "/api/monitoring/scan-aging": "can_manage_users",
+    "/api/tickets/triage": "can_triage_tickets",
+    "/api/monitoring/backup": "can_manage_backups",
+    "/api/monitoring/restore-backup": "can_manage_backups",
+    "/api/operations/firewall/toggle": "can_manage_firewall",
+    "/api/operations/server-config/update": "can_manage_firewall",
+    "/api/network/forbidden-urls/create": "can_manage_firewall",
+    "/api/network/forbidden-urls/update": "can_manage_firewall",
+    "/api/network/forbidden-urls/toggle-status": "can_manage_firewall",
+    "/api/network/forbidden-urls/delete": "can_manage_firewall",
+}
 
-def get_session_user(token: str):
+
+def has_staff_permission(user, permission):
+    return bool(user and user["role"] in STAFF_ROLES and user["permissions"].get(permission))
+
+
+def session_reference(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def hash_recovery_code(code, salt):
+    digest = hashlib.pbkdf2_hmac("sha256", code.encode("ascii"), salt.encode("ascii"), 600_000)
+    return f"{salt}:{digest.hex()}"
+
+
+def copy_sqlite_snapshot(source, destination):
+    with closing(sqlite3.connect(source)) as live, closing(sqlite3.connect(destination)) as snapshot:
+        live.backup(snapshot)
+
+def is_launcher_workstation(hostname, ip_address):
+    launcher_host = os.environ.get("SYSAD_LOCAL_WORKSTATION", "")
+    return bool(launcher_host and hostname.casefold() == launcher_host.casefold()
+                and ip_address in ("127.0.0.1", "::1"))
+
+
+def telemetry_heartbeat_age(timestamp, now):
+    try:
+        return max(0, (now - datetime.fromisoformat(timestamp)).total_seconds())
+    except (TypeError, ValueError):
+        return float("inf")
+
+
+def active_portal_sessions(conn, now):
+    return conn.execute("""
+        SELECT u.username, u.role, s.client_is_local
+        FROM sessions s JOIN users u ON u.id = s.user_id
+        WHERE s.expires_at > ? AND u.status IN ('Active', 'Aging')
+        ORDER BY s.created_at DESC
+    """, (now.isoformat(),)).fetchall()
+
+
+def latest_local_portal_user(sessions):
+    return next(({"username": session["username"], "role": session["role"]}
+                 for session in sessions if session["client_is_local"]), None)
+
+
+def get_session_user(token: str, client_ip=None):
     """Verifies token against sessions table in User & Roles Database."""
     if not token:
         return None
     with get_db_connection(USER_ROLES_DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute("""
-            SELECT s.token, s.user_id, s.username, s.role, u.full_name, u.email, u.status, u.department, u.year_level, u.must_rotate_password, u.password_changed_at
+            SELECT s.user_id, s.client_is_local, u.username, u.role, u.full_name, u.email, u.status, u.department,
+                   u.year_level, u.must_rotate_password, u.password_changed_at
             FROM sessions s
             JOIN users u ON s.user_id = u.id
-            WHERE s.token = ?
-        """, (token,))
+            WHERE s.token = ? AND s.expires_at > ? AND u.status IN ('Active', 'Aging')
+        """, (token, datetime.now().isoformat()))
         row = cursor.fetchone()
         if row:
+            if row["client_is_local"] is None and client_ip is not None:
+                cursor.execute("""
+                    UPDATE sessions SET client_is_local = ?
+                    WHERE token = ? AND client_is_local IS NULL
+                """, (int(ipaddress.ip_address(client_ip).is_loopback), token))
             # Check permissions for this role (Granular RBAC - Outcome 2)
             cursor.execute("SELECT * FROM roles WHERE role_name = ?", (row["role"],))
             role_info = cursor.fetchone()
             perms = dict(role_info) if role_info else {}
 
             user_data = dict(row)
+            user_data.pop("client_is_local")
             # Check if there are single-account permission overrides (Single Account RBAC Enforcement)
             cursor.execute("SELECT * FROM user_permissions WHERE user_id = ?", (row["user_id"],))
             user_override = cursor.fetchone()
@@ -78,92 +209,136 @@ def get_session_user(token: str):
     return None
 
 def normalize_url_or_domain(text: str) -> str:
-    """Strips scheme, trailing slashes, www, port, trailing dots, and query strings to extract clean domain/pattern."""
-    if not text:
-        return ""
     cleaned = text.lower().strip()
-    if "://" in cleaned:
-        cleaned = cleaned.split("://", 1)[1]
-    if "/" in cleaned:
-        cleaned = cleaned.split("/", 1)[0]
-    if ":" in cleaned:
-        cleaned = cleaned.split(":", 1)[0]
-    cleaned = cleaned.rstrip(".")
-    if cleaned.startswith("www."):
-        cleaned = cleaned[4:]
-    return cleaned.strip()
+    try:
+        hostname = urllib.parse.urlsplit(cleaned if "://" in cleaned else f"//{cleaned}").hostname
+    except ValueError:
+        return ""
+    return (hostname or "").rstrip(".").removeprefix("www.")
+
+
+def browser_filter_pattern(text):
+    try:
+        pattern = normalize_url_or_domain(text).encode("idna").decode("ascii")
+    except UnicodeError:
+        return ""
+    return pattern if re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,252}", pattern) else ""
+
+
+def browser_rule_feed(conn):
+    rules = conn.execute("""
+        SELECT id, domain_pattern FROM forbidden_websites WHERE status = 'ACTIVE' ORDER BY id
+    """)
+    feed = []
+    for rule in rules:
+        pattern = browser_filter_pattern(rule["domain_pattern"])
+        if pattern:
+            feed.append({"id": rule["id"], "pattern": pattern})
+    return {"rules": feed}
+
+
+def publish_browser_rule_snapshot():
+    configured_path = os.environ.get("SYSAD_EXTENSION_RULES_FILE")
+    if configured_path:
+        snapshot = Path(configured_path)
+    elif Path(AUDIT_TICKET_DB_PATH).resolve() == (Path(BASE_DIR) / "data" / "audit_ticket_logs.db").resolve():
+        snapshot = Path(BASE_DIR) / "browser_extension" / "rules_snapshot.json"
+    else:
+        return None
+
+    temporary_path = None
+    try:
+        with get_db_connection(AUDIT_TICKET_DB_PATH) as conn:
+            # Keep concurrent saves from publishing revisions in reverse order.
+            conn.execute("BEGIN IMMEDIATE")
+            content = json.dumps(browser_rule_feed(conn), indent=2) + "\n"
+            if snapshot.is_file() and snapshot.read_bytes() == content.encode("utf-8"):
+                return True
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=snapshot.parent,
+                                             prefix=".rules-", suffix=".tmp", delete=False) as handle:
+                temporary_path = Path(handle.name)
+                handle.write(content)
+            temporary_path.replace(snapshot)
+        return True
+    except (OSError, sqlite3.Error) as error:
+        print(f"Could not update the extension rule snapshot: {error}", file=sys.stderr)
+        return False
+    finally:
+        if temporary_path:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 def check_forbidden_target(target_url: str):
     raw_target = (target_url or "").lower().strip()
     clean_target = normalize_url_or_domain(raw_target)
 
-    # Check dynamic forbidden URL rules from Audit & Ticket Logs DB
-    try:
-        with get_db_connection(AUDIT_TICKET_DB_PATH) as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT domain_pattern, category FROM forbidden_websites WHERE status = 'ACTIVE'")
-            db_rules = cursor.fetchall()
-            for r in db_rules:
-                raw_pat = (r["domain_pattern"] or "").lower().strip()
-                clean_pat = normalize_url_or_domain(raw_pat)
-
-                # Match 1: Clean pattern match (e.g. 'roblox.com' in 'www.roblox.com')
-                if clean_pat and (clean_pat in clean_target or clean_pat in raw_target):
-                    return r["category"]
-
-                # Match 2: Raw pattern match (e.g. 'torrent' keyword)
-                if raw_pat and (raw_pat in raw_target or raw_pat in clean_target):
-                    return r["category"]
-
-                # Match 3: Base name match (e.g. 'roblox' in 'roblox.com')
-                base_name = clean_pat.split('.')[0] if '.' in clean_pat else clean_pat
-                if len(base_name) >= 4 and base_name in raw_target:
-                    return r["category"]
-    except Exception as e:
-        print(f"[DB FILTER ERROR] {e}")
-
-    # Fallback built-in signatures
-    forbidden_keywords = [
-        ("torrent", "P2P / Unauthorized File Sharing"),
-        ("pirate", "Copyright Infringement / P2P"),
-        ("proxy", "Network Proxy / VPN Evasion"),
-        ("vpn-bypass", "Network Tunneling Bypass"),
-        ("gambling", "Gambling / High-Risk Web Content"),
-        ("bet365", "Online Betting Services"),
-        ("crypto", "Unauthorized Cryptomining"),
-        ("mining", "Unauthorized Cryptomining"),
-        ("phish", "Phishing & Credential Harvesting"),
-        ("malware", "Malicious Software / Command & Control"),
-        ("darknet", "Anonymizing Darknet Gateway")
-    ]
-    for kw, cat in forbidden_keywords:
-        if kw in raw_target or kw in clean_target:
-            return cat
+    if not clean_target:
+        return None
+    with get_db_connection(AUDIT_TICKET_DB_PATH) as conn:
+        db_rules = conn.execute(
+            "SELECT domain_pattern, category FROM forbidden_websites WHERE status = 'ACTIVE' ORDER BY id"
+        ).fetchall()
+    for rule in db_rules:
+        pattern = normalize_url_or_domain(rule["domain_pattern"] or "")
+        if not pattern:
+            continue
+        if "." in pattern:
+            if clean_target == pattern or clean_target.endswith("." + pattern):
+                return rule["category"]
+        elif pattern in raw_target:
+            return rule["category"]
     return None
 
-def get_active_or_latest_student(current_user=None):
-    if current_user and current_user.get("role") == "Student":
+def get_gateway_actor(current_user=None):
+    if current_user:
         return current_user
-    try:
-        with get_db_connection(USER_ROLES_DB_PATH) as conn:
-            cursor = conn.cursor()
-            cursor.execute("""
-                SELECT u.username, u.full_name, u.role, u.department 
-                FROM sessions s JOIN users u ON s.user_id = u.id 
-                WHERE u.role = 'Student'
-                ORDER BY s.created_at DESC LIMIT 1
-            """)
-            row = cursor.fetchone()
-            if row:
-                return dict(row)
-    except Exception as e:
-        print(f"[SESSION QUERY NOTICE] {e}")
     return {
-        "username": "alex.student",
-        "full_name": "Alex Vance",
-        "role": "Student",
-        "department": "Information Technology"
+        "username": "guest",
+        "full_name": "Guest",
+        "role": "Unauthenticated"
     }
+
+
+def open_public_web_socket(hostname, port):
+    for family, kind, protocol, _, address in socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM):
+        ip = ipaddress.ip_address(address[0])
+        if not ip.is_global or ip.is_multicast:
+            continue
+        upstream = socket.socket(family, kind, protocol)
+        try:
+            upstream.settimeout(5)
+            upstream.connect(address)
+            return upstream
+        except OSError:
+            upstream.close()
+    raise OSError("No public web address could be reached")
+
+
+def relay_https_tunnel(client, upstream):
+    peers = {client: upstream, upstream: client}
+    while peers:
+        readable, _, _ = select.select(list(peers), [], [], 90)
+        if not readable:
+            return
+        for source in readable:
+            destination = peers[source]
+            chunk = source.recv(65536)
+            if chunk:
+                destination.sendall(chunk)
+            else:
+                del peers[source]
+                destination.shutdown(socket.SHUT_WR)
+
+
+def proxy_headers(headers, extra=()):
+    ignored = {"connection", "keep-alive", "proxy-connection", "proxy-authenticate",
+               "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", *extra}
+    for value in headers.get_all("Connection", []):
+        ignored.update(field.strip().lower() for field in value.split(","))
+    return [(name, value) for name, value in headers.items() if name.lower() not in ignored]
+
 
 def render_gateway_block_page(target_url, matched_reason, student_username, student_fullname, client_ip, incident_code):
     return f"""<!DOCTYPE html>
@@ -185,7 +360,7 @@ def render_gateway_block_page(target_url, matched_reason, student_username, stud
 <body>
   <div class="gateway-box">
     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:1rem;">
-      <span class="gateway-pill">PACKET DROPPED BY FIREWALL GATEWAY</span>
+      <span class="gateway-pill">BLOCKED BY GATEWAY POLICY</span>
       <span style="font-size:0.75rem; color:var(--text-muted); font-family:monospace;">FW-RULE-06 ACTIVE</span>
     </div>
 
@@ -263,7 +438,8 @@ def render_gateway_allowed_page(target_url, student_username, student_fullname):
 class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
     
     def log_message(self, format, *args):
-        # Clean terminal output
+        if self.path.split("?", 1)[0] == "/api/health":
+            return
         sys.stderr.write(f"[{datetime.now().strftime('%H:%M:%S')}] {args[0]} - {args[1]}\n")
 
     def send_json(self, data, status=200, headers=None):
@@ -271,12 +447,14 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header('Content-Type', 'application/json; charset=utf-8')
         self.send_header('Content-Length', str(len(response_bytes)))
-        self.send_header('Access-Control-Allow-Origin', '*')
-        self.send_header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type, Authorization')
-        if headers:
-            for k, v in headers.items():
-                self.send_header(k, v)
+        response_headers = {
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+            'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+        }
+        response_headers.update(headers or {})
+        for name, value in response_headers.items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(response_bytes)
 
@@ -284,44 +462,183 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
         self.send_json({"error": message, "success": False}, status=status)
 
     def do_OPTIONS(self):
+        if self.path in (BROWSER_RULES_PATH, BROWSER_BLOCK_PATH):
+            if not self.allow_browser_extension(preflight=True):
+                return
+            self.send_response(204)
+            for name, value in BROWSER_EXTENSION_HEADERS.items():
+                self.send_header(name, value)
+            self.end_headers()
+            return
         self.send_response(204)
         self.send_header('Access-Control-Allow-Origin', '*')
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
         self.send_header('Access-Control-Allow-Headers', 'Content-Type, Authorization')
         self.end_headers()
 
-    def do_CONNECT(self):
-        # Handles HTTPS proxy inspection when browser is configured with proxy 127.0.0.1:8000
-        host = self.path.split(":")[0].lower().strip()
-        if host in ["localhost", "127.0.0.1", "0.0.0.0", "::1"]:
-            self.send_response(200, "Connection Established")
-            self.end_headers()
-            return
+    def allow_browser_extension(self, preflight=False):
+        origin = self.headers.get("Origin")
+        is_local = ipaddress.ip_address(self.client_address[0]).is_loopback and self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}"
+        if preflight:
+            allowed = is_local and origin == BROWSER_EXTENSION_ORIGIN
+        else:
+            allowed = (is_local and origin in (None, BROWSER_EXTENSION_ORIGIN)
+                       and self.headers.get("X-SYSAD-Extension") == BROWSER_EXTENSION_ID)
+        if not allowed:
+            self.send_json({"error": "The local SYSAD browser extension is required."}, 403,
+                           headers=BROWSER_EXTENSION_HEADERS)
+        return allowed
 
-        matched_reason = check_forbidden_target(host)
+    def send_browser_rules(self):
+        with get_db_connection(AUDIT_TICKET_DB_PATH) as conn:
+            feed = browser_rule_feed(conn)
+        self.send_json(feed, headers=BROWSER_EXTENSION_HEADERS)
+
+    def send_browser_rule_change(self, message):
+        updated = publish_browser_rule_snapshot()
+        if updated is False:
+            message += ". SYSAD saved the rule, but could not update the extension folder."
+        self.send_json({"success": True, "message": message, "snapshot_updated": updated})
+
+    def record_browser_block(self, body):
+        rule_id = body.get("rule_id")
+        hostname = body.get("hostname")
+        if type(rule_id) is not int or not 1 <= rule_id <= 2147483647 or not isinstance(hostname, str):
+            self.send_json({"error": "A rule and hostname are required."}, 400, headers=BROWSER_EXTENSION_HEADERS)
+            return
+        hostname = hostname.lower().rstrip(".")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,252}", hostname):
+            self.send_json({"error": "Invalid hostname."}, 400, headers=BROWSER_EXTENSION_HEADERS)
+            return
+        with get_db_connection(AUDIT_TICKET_DB_PATH) as conn:
+            rule = conn.execute("""
+                SELECT domain_pattern, category FROM forbidden_websites WHERE id = ? AND status = 'ACTIVE'
+            """, (rule_id,)).fetchone()
+        pattern = browser_filter_pattern(rule["domain_pattern"]) if rule else ""
+        if not pattern or not (
+            (hostname == pattern or hostname.endswith("." + pattern)) if "." in pattern else pattern in hostname
+        ):
+            self.send_json({"error": "This block rule is no longer active for this site."}, 409,
+                           headers=BROWSER_EXTENSION_HEADERS)
+            return
+        account = get_session_user(self.get_auth_token())
+        user = get_gateway_actor(account)
+        incident = f"SEC-INC-{uuid.uuid4().hex[:6].upper()}"
+        policy_rule = "FW-RULE-06"
+        client_ip = self.client_address[0]
+        log_audit_event("WEB_FILTER_BLOCKED", user["username"], user["role"],
+                        f"SYSAD browser extension blocked Target '{hostname}' (Category: {rule['category']}). "
+                        f"Policy Rule {policy_rule}. Incident: {incident}", client_ip)
+        self.send_json({
+            "incident": incident,
+            "category": rule["category"],
+            "policy_rule": policy_rule,
+            "client_ip": client_ip,
+            "account": {"username": account["username"], "full_name": account["full_name"]} if account else None,
+        }, headers=BROWSER_EXTENSION_HEADERS)
+
+    def check_browser_proxy(self, target, hostname):
+        client_ip = self.client_address[0]
+        if not ipaddress.ip_address(client_ip).is_loopback:
+            self.send_error(403, "SYSAD browser proxy accepts local connections only")
+            return False
+        matched_reason = check_forbidden_target(target)
         if matched_reason:
             incident_code = f"SEC-INC-{uuid.uuid4().hex[:6].upper()}"
-            client_ip = self.client_address[0]
-            student = get_active_or_latest_student()
-            incident_details = (
-                f"Campus Firewall PROXY BLOCKED external browser access by student '{student['username']}': "
-                f"Target '{host}' (Category: {matched_reason}). Policy Rule FW-RULE-06 enforced. Dropped."
-            )
-            log_audit_event("WEB_FILTER_BLOCKED", student["username"], "Student", incident_details, client_ip)
-            print(f"[CAMPUS GATEWAY PROXY] BLOCKED CONNECT: '{host}' from student '{student['username']}' ({incident_code})")
-            
-            html_resp = render_gateway_block_page(
-                host, matched_reason, student["username"], student["full_name"], client_ip, incident_code
-            ).encode("utf-8")
-            self.send_response(403, "Forbidden")
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(html_resp)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(html_resp)
+            log_audit_event("WEB_FILTER_BLOCKED", "guest", "Unauthenticated",
+                            f"Browser proxy blocked target '{hostname}' (Category: {matched_reason}). "
+                            f"Policy Rule FW-RULE-06. Incident: {incident_code}", client_ip)
+            self.send_error(403, "Blocked by the SYSAD web filter",
+                            f"{hostname} is blocked by campus policy. Incident: {incident_code}.")
+            return False
+        return True
+
+    def do_CONNECT(self):
+        try:
+            destination = urllib.parse.urlsplit("//" + self.path)
+            hostname = destination.hostname
+            if not hostname or destination.port != 443 or destination.netloc != self.path or destination.username is not None:
+                raise ValueError("Expected a hostname and HTTPS port")
+        except ValueError:
+            self.send_error(400, "Only standard HTTPS destinations are supported")
+            return
+        if not self.check_browser_proxy(hostname, hostname):
+            return
+
+        try:
+            upstream = open_public_web_socket(hostname, 443)
+        except OSError:
+            self.send_error(502, "Could not connect to the destination")
+            return
+        with closing(upstream):
             self.close_connection = True
+            self.connection.settimeout(10)
+            upstream.settimeout(10)
+            try:
+                self.send_response(200, "Connection Established")
+                self.end_headers()
+                relay_https_tunnel(self.connection, upstream)
+            except OSError:
+                return
+
+    def forward_browser_http(self, destination):
+        try:
+            hostname = destination.hostname
+            if not hostname or destination.port not in (None, 80) or destination.username is not None:
+                raise ValueError("Invalid HTTP destination")
+        except ValueError:
+            self.send_error(400, "Only standard HTTP destinations are supported")
+            return
+        if not self.check_browser_proxy(self.path, hostname):
+            return
+        if self.command not in ("GET", "HEAD"):
+            self.send_error(405, "Use HTTPS for this request method")
+            return
+
+        path = urllib.parse.urlunsplit(("", "", destination.path or "/", destination.query, ""))
+        with closing(http.client.HTTPConnection(hostname, 80, timeout=10)) as upstream:
+            try:
+                upstream.sock = open_public_web_socket(hostname, 80)
+                upstream.putrequest(self.command, path, skip_accept_encoding=True)
+                for name, value in proxy_headers(self.headers, ("host", "content-length")):
+                    upstream.putheader(name, value)
+                upstream.putheader("Connection", "close")
+                upstream.endheaders()
+                response = upstream.getresponse()
+            except (OSError, ValueError, http.client.HTTPException):
+                self.send_error(502, "Could not connect to the destination")
+                return
+
+            self.close_connection = True
+            try:
+                self.send_response_only(response.status, response.reason)
+                extra = ("content-length",) if response.chunked else ()
+                for name, value in proxy_headers(response.headers, extra):
+                    self.send_header(name, value)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if self.command != "HEAD":
+                    shutil.copyfileobj(response, self.wfile, length=65536)
+            except (OSError, http.client.HTTPException):
+                return
+
+    def do_HEAD(self):
+        if not self.handle_absolute_browser_request():
+            self.send_error(405, "HEAD is available only for proxied HTTP pages")
+
+    def handle_absolute_browser_request(self):
+        if not self.path.lower().startswith(("http://", "https://")):
+            return False
+        try:
+            destination = urllib.parse.urlsplit(self.path)
+        except ValueError:
+            self.send_error(400, "Invalid proxy URL")
+            return True
+        if destination.scheme != "http":
+            self.send_error(400, "HTTPS requires CONNECT")
         else:
-            self.send_error(502, "Direct proxy tunneling disabled for non-academic targets.")
+            self.forward_browser_http(destination)
+        return True
 
     def get_auth_token(self):
         auth_header = self.headers.get('Authorization', '')
@@ -336,27 +653,31 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def read_json_body(self):
         content_length = int(self.headers.get('Content-Length', 0))
-        if content_length > 0:
-            body = self.rfile.read(content_length).decode('utf-8')
-            try:
-                return json.loads(body)
-            except Exception:
-                return None
-        return {}
+        if not 0 <= content_length <= 1024 * 1024:
+            raise ValueError("Invalid request body length")
+        body = json.loads(self.rfile.read(content_length)) if content_length else {}
+        if not isinstance(body, dict):
+            raise ValueError("Expected a JSON object")
+        return body
 
     # -------------------------------------------------------------
     # GET Request Dispatcher
     # -------------------------------------------------------------
     def do_GET(self):
+        if self.handle_absolute_browser_request():
+            return
         parsed_url = urllib.parse.urlparse(self.path)
         path = parsed_url.path
+        if path == BROWSER_RULES_PATH:
+            if self.allow_browser_extension():
+                self.send_browser_rules()
+            return
         query_params = urllib.parse.parse_qs(parsed_url.query)
 
         # ---------------------------------------------------------
         # Campus Security Gateway & Web Filter (External Browser Inspection)
         # ---------------------------------------------------------
         host_header = self.headers.get("Host", "").split(":")[0].lower().strip()
-        url_host = (parsed_url.hostname or "").lower().strip()
         local_hosts = {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
 
         # Check if URL path is direct domain navigation (e.g. localhost:8000/youtube.com or /roblox.com)
@@ -367,16 +688,12 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
             and not clean_path.endswith(('.html', '.js', '.css', '.png', '.jpg', '.ico', '.svg', '.json', '.map'))
         )
 
-        # It is a proxy request ONLY IF the target host is an external domain (NOT localhost / 127.0.0.1)
-        is_proxy_req = bool(parsed_url.scheme in ["http", "https"] and url_host and url_host not in local_hosts)
         is_external_host = bool(host_header and host_header not in local_hosts and not parsed_url.scheme)
         is_gateway_req = path in ["/gateway", "/browse", "/search", "/proxy"] or path.startswith(("/gateway/", "/browse/", "/search/"))
 
-        if is_direct_domain_path or is_external_host or is_proxy_req or is_gateway_req:
+        if is_direct_domain_path or is_external_host or is_gateway_req:
             try:
-                if is_proxy_req:
-                    target_url = self.path
-                elif is_external_host:
+                if is_external_host:
                     target_url = f"http://{host_header}{self.path}"
                 elif is_direct_domain_path:
                     target_url = clean_path
@@ -392,7 +709,7 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
 
                 token = self.get_auth_token()
                 user = get_session_user(token)
-                student = get_active_or_latest_student(user)
+                student = get_gateway_actor(user)
 
                 matched_reason = check_forbidden_target(target_url)
 
@@ -401,9 +718,10 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                     client_ip = self.client_address[0] if hasattr(self, 'client_address') and self.client_address else "127.0.0.1"
                     incident_details = (
                         f"Campus Firewall BLOCKED external browser access by student '{student['username']}': "
-                        f"Target '{target_url}' (Category: {matched_reason}). Policy Rule FW-RULE-06 enforced. Packets dropped."
+                        f"Target '{target_url}' (Category: {matched_reason}). Policy Rule FW-RULE-06 enforced. Gateway request denied."
                     )
-                    log_audit_event("WEB_FILTER_BLOCKED", student["username"], "Student", incident_details, client_ip)
+                    log_audit_event("WEB_FILTER_BLOCKED", student["username"], student["role"],
+                                    f"{incident_details} Incident: {incident_code}", client_ip)
                     print(f"[CAMPUS GATEWAY FIREWALL] BLOCKED external browser access: '{target_url}' by student '{student['username']}' ({incident_code})")
 
                     html_resp = render_gateway_block_page(
@@ -443,8 +761,9 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
             return
         elif path.startswith("/static/"):
             rel_path = path[8:]
-            local_path = os.path.join(BASE_DIR, "static", rel_path.replace("/", os.sep))
-            if os.path.exists(local_path) and os.path.isfile(local_path):
+            static_dir = os.path.realpath(os.path.join(BASE_DIR, "static"))
+            local_path = os.path.realpath(os.path.join(static_dir, rel_path))
+            if local_path.startswith(static_dir + os.sep) and os.path.isfile(local_path):
                 content_type = "text/plain"
                 if local_path.endswith(".css"): content_type = "text/css"
                 elif local_path.endswith(".js"): content_type = "application/javascript"
@@ -459,9 +778,28 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
 
         # API Routes
         token = self.get_auth_token()
-        current_user = get_session_user(token)
+        current_user = get_session_user(token, self.client_address[0])
+
+        if current_user and current_user["must_rotate_password"] and path != "/api/auth/session":
+            self.send_error_json("Update your password before continuing.", 403)
+            return
+        permission = READ_PERMISSIONS.get(path)
+        if (permission or path in ("/api/monitoring/maintenance", "/api/auth/active-sessions")) and not current_user:
+            self.send_error_json("Authentication required", 401)
+            return
+        if permission and not has_staff_permission(current_user, permission):
+            self.send_error_json("Permission denied", 403)
+            return
+        if path == "/api/monitoring/maintenance" and not has_staff_permission(current_user, "can_manage_backups"):
+            self.send_error_json("Permission denied", 403)
+            return
 
         # Process 1.0: RBAC Policy Engine & Session Check
+        if path == "/api/health":
+            self.send_json({"service": "SYSAD", "instance": PORTAL_INSTANCE},
+                           headers={"Cache-Control": "no-store"})
+            return
+
         if path == "/api/auth/session":
             if current_user:
                 self.send_json({"authenticated": True, "user": current_user})
@@ -480,7 +818,7 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                     SELECT u.id, u.username, u.full_name, u.email, u.department, u.year_level, u.status,
                            p.can_submit_tickets, p.can_view_own_tickets, p.can_manage_users,
                            p.can_triage_tickets, p.can_view_telemetry, p.can_manage_backups,
-                           p.can_manage_patches, p.can_manage_firewall, p.can_view_audit_logs,
+                           p.can_manage_firewall, p.can_view_audit_logs,
                            p.updated_at
                     FROM users u
                     LEFT JOIN user_permissions p ON u.id = p.user_id
@@ -566,19 +904,22 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
 
         # Process 3.0: Troubleshooting Ledger (Outcome 4: Accelerated Incident Resolution)
         elif path == "/api/tickets":
+            if not current_user:
+                self.send_error_json("Authentication required", 401)
+                return
             with get_db_connection(AUDIT_TICKET_DB_PATH) as conn:
                 cursor = conn.cursor()
-                if current_user and current_user["role"] == "Student":
+                if not has_staff_permission(current_user, "can_triage_tickets"):
                     # Check single-account / role permission
-                    if current_user.get("permissions", {}).get("can_view_own_tickets") == 0:
+                    if not current_user["permissions"].get("can_view_own_tickets"):
                         self.send_json({"success": True, "tickets": [], "restricted": True})
                         return
 
                     cursor.execute("""
                         SELECT * FROM tickets
-                        WHERE submitted_by_id = ? OR submitted_by_name = ?
+                        WHERE submitted_by_id = ?
                         ORDER BY id DESC
-                    """, (current_user["user_id"], current_user["full_name"]))
+                    """, (current_user["user_id"],))
                 else:
                     # Prioritized Ticket Queue: Critical > High > Medium > Low
                     cursor.execute("""
@@ -610,8 +951,8 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
             total_disk, used_disk, free_disk = shutil.disk_usage(".")
             disk_pct = round((used_disk / total_disk) * 100, 1)
 
-            base_cpu = 28.5 + (random.random() * 14 - 7)
-            base_ram = 56.2 + (random.random() * 8 - 4)
+            cpu_percent = psutil.cpu_percent(interval=0.2) if psutil else None
+            ram_percent = psutil.virtual_memory().percent if psutil else None
 
             now_iso = datetime.now().isoformat()
             try:
@@ -620,9 +961,9 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                     ucur.execute("SELECT COUNT(*) FROM sessions WHERE expires_at > ?", (now_iso,))
                     active_auth_sessions = ucur.fetchone()[0]
             except Exception:
-                active_auth_sessions = 1
+                active_auth_sessions = 0
 
-            active_conns = max(active_auth_sessions, 1)
+            active_conns = active_auth_sessions
 
             with get_db_connection(AUDIT_TICKET_DB_PATH) as conn:
                 cursor = conn.cursor()
@@ -634,8 +975,8 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                 sys_status = "Attention Required"
 
             telemetry_data = {
-                "cpu_percent": round(base_cpu, 1),
-                "ram_percent": round(base_ram, 1),
+                "cpu_percent": cpu_percent,
+                "ram_percent": ram_percent,
                 "disk_percent": disk_pct,
                 "disk_free_gb": round(free_disk / (1024**3), 1),
                 "disk_total_gb": round(total_disk / (1024**3), 1),
@@ -764,9 +1105,16 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/monitoring/audit-logs":
             with get_db_connection(AUDIT_TICKET_DB_PATH) as conn:
                 cursor = conn.cursor()
-                limit = int(query_params.get("limit", [50])[0])
+                try:
+                    limit = min(200, max(1, int(query_params.get("limit", [50])[0])))
+                except ValueError:
+                    self.send_error_json("Limit must be an integer")
+                    return
                 cursor.execute("SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?", (limit,))
                 logs = [dict(l) for l in cursor.fetchall()]
+                for entry in logs:
+                    if entry["event_type"] == "HIGH_RESOURCE_USAGE":
+                        show_telemetry_audit_actor(entry)
                 self.send_json({"success": True, "audit_logs": logs})
             return
 
@@ -783,63 +1131,57 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
             with get_db_connection(AUDIT_TICKET_DB_PATH) as conn:
                 cursor = conn.cursor()
                 cursor.execute("SELECT * FROM server_config ORDER BY category, key")
-                configs = [dict(c) for c in cursor.fetchall()]
+                configs = [
+                    {**dict(row), "description": RUNTIME_SETTINGS[row["key"]][2]}
+                    for row in cursor.fetchall() if row["key"] in RUNTIME_SETTINGS
+                ]
                 self.send_json({"success": True, "server_configs": configs})
             return
 
         # Client-Side Student Workstations Telemetry (Outcome 5 & Client Agent)
         elif path == "/api/telemetry/student-workstations":
-            # Check who the currently active or most recently logged in student is
-            current_student = None
-            try:
-                with get_db_connection(USER_ROLES_DB_PATH) as u_conn:
-                    u_cursor = u_conn.cursor()
-                    u_cursor.execute("""
-                        SELECT username FROM sessions 
-                        WHERE role = 'Student' AND expires_at > ?
-                        ORDER BY created_at DESC LIMIT 1
-                    """, (datetime.now().isoformat(),))
-                    act = u_cursor.fetchone()
-                    if act:
-                        current_student = act["username"]
-                    else:
-                        u_cursor.execute("""
-                            SELECT username FROM users 
-                            WHERE role = 'Student' AND last_login IS NOT NULL
-                            ORDER BY last_login DESC LIMIT 1
-                        """)
-                        rec = u_cursor.fetchone()
-                        if rec:
-                            current_student = rec["username"]
-            except Exception:
-                pass
-
+            if not current_user:
+                self.send_error_json("Authentication required", 401)
+                return
+            query = "SELECT * FROM student_pc_telemetry"
+            params = ()
+            staff_view = has_staff_permission(current_user, "can_view_telemetry")
+            if not staff_view:
+                if current_user["role"] != "Student":
+                    self.send_error_json("Permission denied", 403)
+                    return
+                query += """
+                    WHERE student_username = ?
+                       OR (hostname = ? COLLATE NOCASE AND ip_address IN ('127.0.0.1', '::1'))
+                """
+                params = (current_user["username"], os.environ.get("SYSAD_LOCAL_WORKSTATION", ""))
             with get_db_connection(AUDIT_TICKET_DB_PATH) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT * FROM student_pc_telemetry ORDER BY last_heartbeat DESC")
-                rows = [dict(r) for r in cursor.fetchall()]
-                
-                # Dynamic calculation of online/offline status (online if reported within last 20 seconds)
-                now = datetime.now()
-                my_host = socket.gethostname().upper()
-                for r in rows:
-                    # Dynamically bind local workstation student to active/recent student
-                    if current_student and (r["hostname"].upper() == my_host or r["ip_address"] in ("127.0.0.1", "::1")):
-                        r["student_username"] = current_student
+                rows = [dict(row) for row in conn.execute(query + " ORDER BY last_heartbeat DESC", params)]
+            now = datetime.now()
+            with get_db_connection(USER_ROLES_DB_PATH) as conn:
+                sessions = active_portal_sessions(conn, now)
+            signed_in_students = {session["username"] for session in sessions if session["role"] == "Student"}
+            local_user = latest_local_portal_user(sessions)
+            visible_rows = []
+            for row in rows:
+                launcher_workstation = is_launcher_workstation(row["hostname"], row["ip_address"])
+                if launcher_workstation:
+                    row["signed_in_username"] = local_user["username"] if local_user else None
+                    row["signed_in_role"] = local_user["role"] if local_user else None
+                    row["student_username"] = local_user["username"] if local_user and local_user["role"] == "Student" else ""
+                has_active_user = bool(local_user) if launcher_workstation else row["student_username"] in signed_in_students
+                if not staff_view and row["student_username"] != current_user["username"]:
+                    continue
+                row.pop("mac_address", None)
+                heartbeat_age = telemetry_heartbeat_age(row["last_heartbeat"], now)
+                row["seconds_ago"] = int(heartbeat_age) if math.isfinite(heartbeat_age) else None
+                if not has_active_user:
+                    row["status"] = "INACTIVE"
+                else:
+                    row["status"] = "ONLINE" if heartbeat_age <= TELEMETRY_HEARTBEAT_TIMEOUT_SECONDS else "OFFLINE"
+                visible_rows.append(row)
 
-                    try:
-                        hb_time = datetime.fromisoformat(r["last_heartbeat"])
-                        diff_sec = (now - hb_time).total_seconds()
-                        r["seconds_ago"] = max(0, int(diff_sec))
-                        if diff_sec > 25:
-                            r["status"] = "OFFLINE"
-                        else:
-                            r["status"] = "ONLINE"
-                    except Exception:
-                        r["seconds_ago"] = 999
-                        r["status"] = "OFFLINE"
-
-                self.send_json({"success": True, "workstations": rows})
+            self.send_json({"success": True, "workstations": visible_rows})
             return
 
         # Query User Web Filter Violations (for Student Security Notice & Incident Ledger)
@@ -891,7 +1233,7 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
 
         # Active Authenticated Sessions List (Admin / IT Staff Governance)
         elif path == "/api/auth/active-sessions":
-            if not current_user or current_user["role"] not in ["Administrator", "IT Staff"]:
+            if not has_staff_permission(current_user, "can_manage_users"):
                 self.send_error_json("Unauthorized: Administrator or IT Staff privileges required", 403)
                 return
 
@@ -901,16 +1243,19 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                     SELECT s.token, s.user_id, s.username, s.role, s.created_at, s.expires_at,
                            u.full_name, u.department, u.status as account_status
                     FROM sessions s
-                    LEFT JOIN users u ON s.user_id = u.id
+                    JOIN users u ON s.user_id = u.id
+                    WHERE (? = 'Administrator' OR u.role != 'Administrator')
                     ORDER BY s.created_at DESC
-                """)
+                """, (current_user["role"],))
                 rows = [dict(r) for r in cursor.fetchall()]
 
             now_iso = datetime.now().isoformat()
             for r in rows:
-                r["is_active"] = (r.get("expires_at", "") > now_iso)
-                raw_tok = r.get("token", "")
-                r["token_masked"] = f"{raw_tok[:16]}...{raw_tok[-6:]}" if len(raw_tok) > 24 else raw_tok
+                r["is_active"] = r["expires_at"] > now_iso and r["account_status"] in ("Active", "Aging")
+                raw_token = r.pop("token")
+                r["session_reference"] = session_reference(raw_token)
+                r["is_current"] = raw_token == token
+                r["token_masked"] = f"{raw_token[:12]}…{raw_token[-6:]}" if len(raw_token) > 24 else "••••"
 
             self.send_json({"success": True, "sessions": rows})
             return
@@ -934,7 +1279,7 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
             fields = [
                 "can_submit_tickets", "can_view_own_tickets", "can_manage_users",
                 "can_triage_tickets", "can_view_telemetry", "can_manage_backups",
-                "can_manage_patches", "can_manage_firewall", "can_view_audit_logs"
+                "can_manage_firewall", "can_view_audit_logs"
             ]
 
             cursor.execute("SELECT * FROM roles WHERE role_name = ?", (target_user["role"],))
@@ -950,9 +1295,9 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
 
             cursor.execute("""
                 INSERT INTO user_permissions (user_id, username, can_submit_tickets, can_view_own_tickets, can_manage_users,
-                                             can_triage_tickets, can_view_telemetry, can_manage_backups, can_manage_patches,
+                                             can_triage_tickets, can_view_telemetry, can_manage_backups,
                                              can_manage_firewall, can_view_audit_logs, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET
                     username = excluded.username,
                     can_submit_tickets = excluded.can_submit_tickets,
@@ -961,7 +1306,6 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                     can_triage_tickets = excluded.can_triage_tickets,
                     can_view_telemetry = excluded.can_view_telemetry,
                     can_manage_backups = excluded.can_manage_backups,
-                    can_manage_patches = excluded.can_manage_patches,
                     can_manage_firewall = excluded.can_manage_firewall,
                     can_view_audit_logs = excluded.can_view_audit_logs,
                     updated_at = excluded.updated_at
@@ -969,7 +1313,7 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                 target_user["id"], target_user["username"],
                 perm_values["can_submit_tickets"], perm_values["can_view_own_tickets"], perm_values["can_manage_users"],
                 perm_values["can_triage_tickets"], perm_values["can_view_telemetry"], perm_values["can_manage_backups"],
-                perm_values["can_manage_patches"], perm_values["can_manage_firewall"], perm_values["can_view_audit_logs"],
+                perm_values["can_manage_firewall"], perm_values["can_view_audit_logs"],
                 now_str
             ))
             conn.commit()
@@ -1002,24 +1346,47 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
     # POST Request Dispatcher
     # -------------------------------------------------------------
     def do_POST(self):
+        if self.handle_absolute_browser_request():
+            return
         parsed_url = urllib.parse.urlparse(self.path)
         path = parsed_url.path
-        body = self.read_json_body() or {}
+        if path == BROWSER_BLOCK_PATH and not self.allow_browser_extension():
+            return
+        try:
+            body = self.read_json_body()
+        except (ValueError, UnicodeError):
+            self.send_json({"error": "Request body must be a valid JSON object"}, 400,
+                           headers=BROWSER_EXTENSION_HEADERS if path == BROWSER_BLOCK_PATH else None)
+            return
+        if path == BROWSER_BLOCK_PATH:
+            self.record_browser_block(body)
+            return
         token = self.get_auth_token()
-        current_user = get_session_user(token)
+        current_user = get_session_user(token, self.client_address[0])
+        if current_user and current_user["must_rotate_password"] and path not in (
+            "/api/auth/login", "/api/auth/logout", "/api/auth/password-update", "/api/auth/register-student",
+            "/api/auth/reset-password"
+        ):
+            self.send_error_json("Update your password before continuing.", 403)
+            return
+        permission = WRITE_PERMISSIONS.get(path)
+        if permission and not has_staff_permission(current_user, permission):
+            self.send_error_json("Permission denied", 403)
+            return
 
         # ---------------------------------------------------------
         # Process 1.0: RBAC Policy Engine
         # ---------------------------------------------------------
         if path == "/api/auth/login":
             username = body.get("username", "").strip()
-            password = body.get("password", "").strip()
+            password = body.get("password", "")
 
             if not username or not password:
                 self.send_error_json("Username and password are required")
                 return
 
             with get_db_connection(USER_ROLES_DB_PATH) as conn:
+                conn.execute("BEGIN IMMEDIATE")
                 cursor = conn.cursor()
                 cursor.execute("SELECT * FROM users WHERE username = ?", (username,))
                 user_row = cursor.fetchone()
@@ -1043,16 +1410,25 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
 
                 # Retrieve max_failed_logins policy from server_config (Outcome 6: Optimized IT Operations)
                 max_failed_logins = 5
-                timeout_mins = 120
+                timeout_mins = 60
+                rotation_days = 90
                 try:
                     with get_db_connection(AUDIT_TICKET_DB_PATH) as cfg_conn:
                         cfg_cur = cfg_conn.cursor()
-                        cfg_cur.execute("SELECT key, value FROM server_config WHERE key IN ('max_failed_logins', 'session_timeout_minutes')")
+                        cfg_cur.execute("SELECT key, value FROM server_config")
                         for k, val in cfg_cur.fetchall():
-                            if k == 'max_failed_logins' and val.strip().isdigit():
-                                max_failed_logins = int(val.strip())
-                            elif k == 'session_timeout_minutes' and val.strip().isdigit():
-                                timeout_mins = int(val.strip())
+                            if k not in RUNTIME_SETTINGS or not val.strip().isdigit():
+                                continue
+                            number = int(val)
+                            minimum, maximum, _ = RUNTIME_SETTINGS[k]
+                            if not minimum <= number <= maximum:
+                                continue
+                            if k == "max_failed_logins":
+                                max_failed_logins = number
+                            elif k == "session_timeout_minutes":
+                                timeout_mins = number
+                            elif k == "credential_rotation_days":
+                                rotation_days = number
                 except Exception:
                     pass
 
@@ -1091,44 +1467,24 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                 # Password matched!
                 # Issue Token & Enforce RBAC
                 new_token = f"SYSAD-TOKEN-{uuid.uuid4().hex}"
-                now_str = datetime.now().isoformat()
-                expires_str = (datetime.now() + timedelta(minutes=timeout_mins)).isoformat()
+                now = datetime.now()
+                now_str = now.isoformat()
+                expires_str = (now + timedelta(minutes=timeout_mins)).isoformat()
+                rotation_cutoff = (now - timedelta(days=rotation_days)).isoformat()
+                password_date = user_row["password_changed_at"] or user_row["created_at"]
+                rotation_notice = bool(user_row["must_rotate_password"] or password_date < rotation_cutoff)
 
                 cursor.execute("""
-                    INSERT INTO sessions (token, user_id, username, role, created_at, expires_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                """, (new_token, user_row["id"], user_row["username"], user_row["role"], now_str, expires_str))
+                    INSERT INTO sessions (token, user_id, username, role, created_at, expires_at, client_is_local)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (new_token, user_row["id"], user_row["username"], user_row["role"], now_str, expires_str,
+                      int(ipaddress.ip_address(self.client_address[0]).is_loopback)))
 
-                cursor.execute("UPDATE users SET failed_attempts = 0, last_login = ? WHERE id = ?", (now_str, user_row["id"]))
+                cursor.execute(
+                    "UPDATE users SET failed_attempts = 0, last_login = ?, must_rotate_password = ? WHERE id = ?",
+                    (now_str, int(rotation_notice), user_row["id"])
+                )
                 conn.commit()
-
-            # If authenticated user is a Student, automatically associate with client workstation telemetry
-            if user_row["role"] == "Student":
-                try:
-                    with get_db_connection(AUDIT_TICKET_DB_PATH) as t_conn:
-                        t_cursor = t_conn.cursor()
-                        client_ip = self.client_address[0]
-                        if client_ip in ("127.0.0.1", "localhost", "::1"):
-                            t_cursor.execute("""
-                                UPDATE student_pc_telemetry
-                                SET student_username = ?
-                                WHERE ip_address IN ('127.0.0.1', 'localhost', '::1')
-                                   OR hostname = ?
-                            """, (user_row["username"], socket.gethostname()))
-                        else:
-                            t_cursor.execute("""
-                                UPDATE student_pc_telemetry
-                                SET student_username = ?
-                                WHERE ip_address = ?
-                            """, (user_row["username"], client_ip))
-                        t_conn.commit()
-                except Exception as e:
-                    print(f"[AUTH] Error linking student to workstation telemetry: {e}")
-
-            # Check if password rotation is required (Outcome 3)
-            rotation_notice = False
-            if user_row["must_rotate_password"] == 1:
-                rotation_notice = True
 
             log_audit_event("AUTH_SUCCESS", user_row["username"], user_row["role"], f"Session established with token {new_token[:15]}...")
 
@@ -1139,7 +1495,7 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                 "token": new_token,
                 "user": user_data,
                 "requires_credential_rotation": rotation_notice
-            }, headers={"Set-Cookie": f"token={new_token}; Path=/; SameSite=Lax"})
+            }, headers={"Set-Cookie": f"token={new_token}; Path=/; SameSite=Lax; HttpOnly"})
             return
 
         # Student Self-Registration (Process 1.0 Account Lifecycle)
@@ -1210,6 +1566,58 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                            headers={"Set-Cookie": "token=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT"})
             return
 
+        elif path == "/api/auth/reset-password":
+            username = body.get("username", "")
+            code = body.get("code", "")
+            new_password = body.get("new_password", "")
+            if not isinstance(new_password, str) or not 6 <= len(new_password) <= 128:
+                self.send_error_json("New password must be between 6 and 128 characters.")
+                return
+            invalid_message = "Invalid or expired recovery code. Ask IT for a new one."
+            if not isinstance(username, str) or not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code.strip()):
+                self.send_error_json(invalid_message)
+                return
+
+            with get_db_connection(USER_ROLES_DB_PATH) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                now = datetime.now().isoformat()
+                account = conn.execute("""
+                    SELECT u.id, u.username, u.role, u.password_hash, c.code_hash, c.failed_attempts
+                    FROM users u JOIN password_reset_codes c ON c.user_id = u.id
+                    WHERE u.username = ? AND u.status IN ('Active', 'Aging') AND c.expires_at > ?
+                """, (username.strip(), now)).fetchone()
+                if not account:
+                    self.send_error_json(invalid_message)
+                    return
+                salt, separator, _ = account["code_hash"].partition(":")
+                if not separator or not hmac.compare_digest(account["code_hash"], hash_recovery_code(code.strip(), salt)):
+                    attempts = account["failed_attempts"] + 1
+                    if attempts >= PASSWORD_RESET_MAX_ATTEMPTS:
+                        conn.execute("DELETE FROM password_reset_codes WHERE user_id = ?", (account["id"],))
+                    else:
+                        conn.execute("UPDATE password_reset_codes SET failed_attempts = ? WHERE user_id = ?",
+                                     (attempts, account["id"]))
+                    conn.commit()
+                    self.send_error_json(invalid_message)
+                    return
+                new_hash = hash_password(new_password)
+                if hmac.compare_digest(account["password_hash"], new_hash):
+                    self.send_error_json("Choose a password different from your previous password.")
+                    return
+
+                conn.execute("""
+                    UPDATE users SET password_hash = ?, password_changed_at = ?,
+                                     must_rotate_password = 0, failed_attempts = 0
+                    WHERE id = ?
+                """, (new_hash, now, account["id"]))
+                conn.execute("DELETE FROM password_reset_codes WHERE user_id = ?", (account["id"],))
+                conn.execute("DELETE FROM sessions WHERE user_id = ?", (account["id"],))
+
+            log_audit_event("PASSWORD_RESET_COMPLETED", account["username"], account["role"],
+                            "Password reset using a one-time recovery code.", self.client_address[0])
+            self.send_json({"success": True, "message": "Password reset. Sign in with your new password."})
+            return
+
         elif path == "/api/auth/password-update":
             if not current_user:
                 self.send_error_json("Unauthorized", 401)
@@ -1218,11 +1626,15 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
             old_pass = body.get("old_password", "")
             new_pass = body.get("new_password", "")
 
-            if len(new_pass) < 6:
+            if not isinstance(old_pass, str) or not isinstance(new_pass, str) or len(new_pass) < 6:
                 self.send_error_json("New password must be at least 6 characters long")
+                return
+            if old_pass == new_pass:
+                self.send_error_json("Choose a password different from your current password")
                 return
 
             with get_db_connection(USER_ROLES_DB_PATH) as conn:
+                conn.execute("BEGIN IMMEDIATE")
                 cursor = conn.cursor()
                 cursor.execute("SELECT password_hash FROM users WHERE id = ?", (current_user["user_id"],))
                 current_hash = cursor.fetchone()[0]
@@ -1236,9 +1648,12 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                 # Clear must_rotate_password on successful rotation
                 cursor.execute("""
                     UPDATE users 
-                    SET password_hash = ?, password_changed_at = ?, must_rotate_password = 0 
+                    SET password_hash = ?, password_changed_at = ?, must_rotate_password = 0,
+                        status = CASE WHEN status = 'Aging' THEN 'Active' ELSE status END
                     WHERE id = ?
                 """, (new_hashed, now_str, current_user["user_id"]))
+                cursor.execute("DELETE FROM sessions WHERE user_id = ? AND token != ?", (current_user["user_id"], token))
+                cursor.execute("DELETE FROM password_reset_codes WHERE user_id = ?", (current_user["user_id"],))
                 conn.commit()
 
             log_audit_event("CREDENTIAL_ROTATION", current_user["username"], current_user["role"], "Credential rotated and password hash updated")
@@ -1259,14 +1674,14 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                 return self.handle_user_permissions_update(current_user, body)
 
             role_name = body.get("role_name")
-            if not role_name:
-                self.send_error_json("Missing role_name")
+            if role_name not in SUPPORTED_ROLES:
+                self.send_error_json("Choose a supported role")
                 return
 
             fields = [
                 "can_submit_tickets", "can_view_own_tickets", "can_manage_users",
                 "can_triage_tickets", "can_view_telemetry", "can_manage_backups",
-                "can_manage_patches", "can_manage_firewall", "can_view_audit_logs"
+                "can_manage_firewall", "can_view_audit_logs"
             ]
 
             updates = []
@@ -1317,6 +1732,50 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
         # ---------------------------------------------------------
         # Process 2.0: Identity Directory Manager (Outcome 1: Automated Account Management)
         # ---------------------------------------------------------
+        elif path == "/api/directory/issue-password-reset":
+            user_id = body.get("user_id")
+            if type(user_id) is not int or user_id < 1:
+                self.send_error_json("A valid user ID is required.")
+                return
+
+            with get_db_connection(USER_ROLES_DB_PATH) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                target = conn.execute("SELECT username, role, status FROM users WHERE id = ?", (user_id,)).fetchone()
+                if not target:
+                    self.send_error_json("Account not found.", 404)
+                    return
+                if user_id == current_user["user_id"] or (
+                    current_user["role"] == "IT Staff" and target["role"] != "Student"
+                ):
+                    self.send_error_json("You cannot issue a recovery code for this account.", 403)
+                    return
+                if target["status"] not in ("Active", "Aging"):
+                    self.send_error_json("The account must be active or aging before issuing a recovery code.", 409)
+                    return
+
+                previous = conn.execute("SELECT code_hash FROM password_reset_codes WHERE user_id = ?", (user_id,)).fetchone()
+                previous_hash = previous["code_hash"] if previous else ""
+                salt = previous_hash.split(":", 1)[0] if ":" in previous_hash else secrets.token_hex(16)
+                while True:
+                    code = f"{secrets.randbelow(1_000_000):06d}"
+                    code_hash = hash_recovery_code(code, salt)
+                    if code_hash != previous_hash:
+                        break
+                expires_at = (datetime.now() + timedelta(minutes=PASSWORD_RESET_EXPIRY_MINUTES)).isoformat()
+                conn.execute("""
+                    INSERT INTO password_reset_codes (user_id, code_hash, expires_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET code_hash = excluded.code_hash,
+                                                      expires_at = excluded.expires_at,
+                                                      failed_attempts = 0
+                """, (user_id, code_hash, expires_at))
+
+            log_audit_event("PASSWORD_RESET_ISSUED", current_user["username"], current_user["role"],
+                            f"Issued a one-time recovery code for '{target['username']}'.", self.client_address[0])
+            self.send_json({"success": True, "code": code, "expires_in_minutes": PASSWORD_RESET_EXPIRY_MINUTES},
+                           headers={"Cache-Control": "no-store"})
+            return
+
         elif path == "/api/directory/provision":
             if not current_user or current_user["role"] not in ["IT Staff", "Administrator"]:
                 self.send_error_json("Unauthorized: Privileged role required", 403)
@@ -1331,6 +1790,12 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
 
             if not username or not full_name or not email:
                 self.send_error_json("Username, Full Name, and Email are required")
+                return
+            if role not in SUPPORTED_ROLES:
+                self.send_error_json("Choose an existing role")
+                return
+            if current_user["role"] != "Administrator" and role in STAFF_ROLES:
+                self.send_error_json("Only an Administrator may provision staff accounts", 403)
                 return
 
             try:
@@ -1358,14 +1823,17 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             cohort_name = body.get("cohort", "CS2026_Lab_Group")
-            count = int(body.get("count", 5))
+            count = body.get("count", 5)
+            if not isinstance(cohort_name, str) or not cohort_name.strip() or type(count) is not int or not 1 <= count <= 100:
+                self.send_error_json("Enter a cohort name and a count between 1 and 100")
+                return
             created_accounts = []
 
             with get_db_connection(USER_ROLES_DB_PATH) as conn:
                 cursor = conn.cursor()
                 now_str = datetime.now().isoformat()
                 for i in range(1, count + 1):
-                    uid = uuid.uuid4().hex[:4]
+                    uid = uuid.uuid4().hex[:10]
                     uname = f"std_{cohort_name.lower()[:6]}_{uid}"
                     fname = f"Cohort Student {uid.upper()}"
                     mail = f"{uname}@campus.edu"
@@ -1407,13 +1875,18 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                     return
 
                 old_status = target["status"]
+                if target["role"] == "Administrator" and (
+                    current_user["role"] != "Administrator" or user_id == current_user["user_id"]
+                ):
+                    self.send_error_json("This administrator status cannot be changed from this account", 403)
+                    return
                 if new_status == "Active":
                     cursor.execute("UPDATE users SET status = ?, failed_attempts = 0 WHERE id = ?", (new_status, user_id))
                 else:
                     cursor.execute("UPDATE users SET status = ? WHERE id = ?", (new_status, user_id))
                 
                 # Proactive Threat Prevention: Revoke all active sessions on suspension or aging
-                if new_status in ["Suspended", "Aging"]:
+                if new_status in ["Suspended", "Aging", "Pending Approval"]:
                     cursor.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
                 conn.commit()
 
@@ -1439,6 +1912,9 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                 target = cursor.fetchone()
                 if not target:
                     self.send_error_json("Student account not found", 404)
+                    return
+                if target["role"] != "Student" or target["status"] != "Pending Approval":
+                    self.send_error_json("Only pending student registrations can be approved", 409)
                     return
 
                 cursor.execute("UPDATE users SET status = 'Active', failed_attempts = 0 WHERE id = ?", (user_id,))
@@ -1471,6 +1947,9 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                 if not target:
                     self.send_error_json("Student account not found", 404)
                     return
+                if target["role"] != "Student" or target["status"] != "Pending Approval":
+                    self.send_error_json("Only pending student registrations can be rejected", 409)
+                    return
 
                 cursor.execute("DELETE FROM users WHERE id = ?", (user_id,))
                 cursor.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
@@ -1497,7 +1976,11 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
             with get_db_connection(USER_ROLES_DB_PATH) as conn:
                 cursor = conn.cursor()
                 # Find inactive accounts older than 120 days that are still Active or Aging
-                cursor.execute("SELECT id, username FROM users WHERE last_login < ? AND status != 'Suspended'", (cleanup_threshold,))
+                cursor.execute("""
+                    SELECT id, username FROM users
+                    WHERE COALESCE(last_login, created_at) < ?
+                      AND status IN ('Active', 'Aging') AND role = 'Student'
+                """, (cleanup_threshold,))
                 orphaned = cursor.fetchall()
                 for u in orphaned:
                     cursor.execute("UPDATE users SET status = 'Suspended' WHERE id = ?", (u["id"],))
@@ -1547,7 +2030,7 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
 
             # Enforce single account & role RBAC permissions
             perms = current_user.get("permissions", {})
-            if perms and perms.get("can_submit_tickets") == 0:
+            if not perms.get("can_submit_tickets"):
                 log_audit_event("UNAUTHORIZED_ACCESS_ATTEMPT", current_user["username"], current_user["role"],
                                 f"Account '{current_user['username']}' attempted to submit ticket but has been denied by RBAC policy")
                 self.send_error_json("Permission Denied: Your account is restricted from submitting tickets by Administrator RBAC policy.", 403)
@@ -1562,7 +2045,10 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                 self.send_error_json("Title and description are required")
                 return
 
-            ticket_code = f"TICK-{random.randint(1005, 9999)}"
+            if priority not in ("Critical", "High", "Medium", "Low"):
+                self.send_error_json("Invalid ticket priority")
+                return
+            ticket_code = f"TICK-{uuid.uuid4().hex[:12].upper()}"
             now_str = datetime.now().isoformat()
 
             with get_db_connection(AUDIT_TICKET_DB_PATH) as conn:
@@ -1596,6 +2082,12 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
             new_priority = body.get("priority")
             assigned_to = body.get("assigned_to", "Unassigned")
             resolution_notes = body.get("resolution_notes", "")
+            if new_status not in ("Open", "In Triage", "In Progress", "Resolved", "Closed"):
+                self.send_error_json("Invalid ticket status")
+                return
+            if new_priority not in ("Critical", "High", "Medium", "Low"):
+                self.send_error_json("Invalid ticket priority")
+                return
 
             with get_db_connection(AUDIT_TICKET_DB_PATH) as conn:
                 cursor = conn.cursor()
@@ -1705,12 +2197,19 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                 self.send_error_json("Unauthorized", 403)
                 return
 
-            timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+            timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
             backup_user_db = os.path.join(BACKUP_DIR, f"user_roles_{timestamp_str}.bak")
             backup_audit_db = os.path.join(BACKUP_DIR, f"audit_tickets_{timestamp_str}.bak")
 
-            shutil.copyfile(USER_ROLES_DB_PATH, backup_user_db)
-            shutil.copyfile(AUDIT_TICKET_DB_PATH, backup_audit_db)
+            try:
+                copy_sqlite_snapshot(AUDIT_TICKET_DB_PATH, backup_audit_db)
+                copy_sqlite_snapshot(USER_ROLES_DB_PATH, backup_user_db)
+            except sqlite3.Error:
+                for filename in (backup_user_db, backup_audit_db):
+                    if os.path.isfile(filename):
+                        os.unlink(filename)
+                self.send_error_json("Could not create the database snapshots", 500)
+                return
 
             title = f"Automated Identity Snapshot ({timestamp_str})"
             details = f"Archived DBs to {os.path.basename(backup_user_db)} and {os.path.basename(backup_audit_db)}"
@@ -1729,7 +2228,7 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
 
             self.send_json({
                 "success": True,
-                "message": "Identity database backup snapshot completed successfully!",
+                "message": "Identity and audit database snapshots created.",
                 "backup_files": [os.path.basename(backup_user_db), os.path.basename(backup_audit_db)]
             })
             return
@@ -1741,56 +2240,63 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             backup_file = body.get("backup_file", "")
+            snapshot_name = r"user_roles_(\d{8}_\d{6}(?:_\d{6})?)\.bak"
             if not backup_file:
                 # Find most recent user backup
-                backups = sorted([f for f in os.listdir(BACKUP_DIR) if f.startswith("user_roles_") and f.endswith(".bak")])
+                backups = sorted(
+                    name for name in os.listdir(BACKUP_DIR)
+                    if re.fullmatch(snapshot_name, name)
+                    and os.path.isfile(os.path.join(BACKUP_DIR, name.replace("user_roles_", "audit_tickets_", 1)))
+                )
                 if not backups:
                     self.send_error_json("No database snapshots found in backup repository")
                     return
                 backup_file = backups[-1]
 
+            if not isinstance(backup_file, str) or not re.fullmatch(snapshot_name, backup_file):
+                self.send_error_json("Choose a valid identity snapshot filename")
+                return
             target_path = os.path.join(BACKUP_DIR, backup_file)
-            if not os.path.exists(target_path):
+            if not os.path.isfile(target_path) or os.path.islink(target_path):
                 self.send_error_json("Snapshot file not found", 404)
                 return
 
-            # Verify integrity
-            shutil.copyfile(target_path, USER_ROLES_DB_PATH)
+            try:
+                with closing(sqlite3.connect(":memory:")) as staged:
+                    source_uri = Path(target_path).resolve().as_uri()
+                    with closing(sqlite3.connect(source_uri + "?mode=ro", uri=True)) as snapshot:
+                        snapshot.backup(staged)
+                    if staged.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                        raise sqlite3.DatabaseError("Invalid database integrity")
+                    staged.execute("SELECT must_rotate_password, failed_attempts, year_level FROM users LIMIT 1").fetchone()
+                    staged.execute("SELECT 1 FROM roles LIMIT 1").fetchone()
+                    staged.execute("SELECT 1 FROM user_permissions LIMIT 1").fetchone()
+                    remove_retired_faculty_role(staged)
+                    staged.execute("DELETE FROM sessions")
+                    ensure_session_location(staged)
+                    ensure_password_reset_table(staged)
+                    staged.execute("DELETE FROM password_reset_codes")
+                    with closing(sqlite3.connect(USER_ROLES_DB_PATH)) as live:
+                        old_sequence = live.execute("SELECT seq FROM sqlite_sequence WHERE name = 'users'").fetchone()
+                        if old_sequence:
+                            staged.execute("UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'users'", old_sequence)
+                        staged.commit()
+                        staged.backup(live)
+            except sqlite3.Error:
+                self.send_error_json("Could not restore the selected identity snapshot")
+                return
             log_audit_event("RAPID_RECOVERY_RESTORE", current_user["username"], current_user["role"],
                             f"Rapid recovery executed: Restored User & Roles DB from snapshot {backup_file}")
 
             self.send_json({
                 "success": True,
-                "message": f"Rapid recovery verified! Database restored from snapshot '{backup_file}'."
+                "message": f"Identity restored from '{backup_file}'. Sign in again to continue."
             })
             return
 
         # ---------------------------------------------------------
         # Outcome 6: Optimized IT Operations (Firewall & Server Config)
         # ---------------------------------------------------------
-        elif path == "/api/monitoring/patch":
-            if not current_user or current_user["role"] not in ["IT Staff", "Administrator"]:
-                self.send_error_json("Unauthorized", 403)
-                return
-
-            patch_name = body.get("title", "SYSAD-SECURITY-UPDATE")
-            patch_details = body.get("details", "General vulnerability remediation and package upgrade.")
-            
-            now_str = datetime.now().isoformat()
-            with get_db_connection(AUDIT_TICKET_DB_PATH) as conn:
-                cursor = conn.cursor()
-                cursor.execute("""
-                    INSERT INTO maintenance_tasks (task_type, title, status, details, created_by, scheduled_at, executed_at)
-                    VALUES ('PATCH', ?, 'Completed', ?, ?, ?, ?)
-                """, (patch_name, patch_details, current_user["username"], now_str, now_str))
-                conn.commit()
-
-            log_audit_event("PATCH_DEPLOYMENT", current_user["username"], current_user["role"],
-                            f"Deployed security patch: {patch_name} ({patch_details})")
-
-            self.send_json({"success": True, "message": f"Patch '{patch_name}' deployed successfully!"})
-            return
-
         elif path == "/api/operations/firewall/toggle":
             if not current_user or current_user["role"] not in ["Administrator", "IT Staff"]:
                 self.send_error_json("Unauthorized", 403)
@@ -1821,39 +2327,38 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                 self.send_error_json("Unauthorized: Administrator or IT Staff privileges required", 403)
                 return
 
-            # Batch configuration update support
-            configs = body.get("configs")
-            if isinstance(configs, list) and len(configs) > 0:
-                with get_db_connection(AUDIT_TICKET_DB_PATH) as conn:
-                    cursor = conn.cursor()
-                    now_str = datetime.now().isoformat()
-                    updated = 0
-                    for item in configs:
-                        k = item.get("key")
-                        v = item.get("value")
-                        if k is not None:
-                            cursor.execute("UPDATE server_config SET value = ?, updated_at = ? WHERE key = ?", (str(v), now_str, k))
-                            updated += 1
-                    conn.commit()
-
-                log_audit_event("SERVER_CONFIG_CHANGE", current_user["username"], current_user["role"],
-                                f"Batch server configuration updated ({updated} parameters)")
-                self.send_json({"success": True, "count": updated, "message": f"Successfully saved {updated} server configuration parameter(s)!"})
+            configs = body.get("configs", [body])
+            if not isinstance(configs, list) or not configs:
+                self.send_error_json("Provide at least one server setting")
                 return
 
-            key = body.get("key")
-            new_value = body.get("value")
+            settings = {}
+            for item in configs:
+                if not isinstance(item, dict):
+                    self.send_error_json("Invalid server setting")
+                    return
+                key = item.get("key")
+                value = str(item.get("value", "")).strip()
+                if not isinstance(key, str) or key not in RUNTIME_SETTINGS:
+                    self.send_error_json("Unknown or unsupported runtime setting")
+                    return
+                minimum, maximum, _ = RUNTIME_SETTINGS[key]
+                if not value.isascii() or not value.isdecimal() or len(value) > 4 or not minimum <= int(value) <= maximum:
+                    self.send_error_json(f"{key} must be an integer from {minimum} to {maximum}")
+                    return
+                settings[key] = str(int(value))
 
+            now_str = datetime.now().isoformat()
             with get_db_connection(AUDIT_TICKET_DB_PATH) as conn:
-                cursor = conn.cursor()
-                now_str = datetime.now().isoformat()
-                cursor.execute("UPDATE server_config SET value = ?, updated_at = ? WHERE key = ?", (new_value, now_str, key))
-                conn.commit()
+                conn.executemany("""
+                    INSERT INTO server_config (key, value, category, description, updated_at)
+                    VALUES (?, ?, 'Security', ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """, [(key, value, RUNTIME_SETTINGS[key][2], now_str) for key, value in settings.items()])
 
             log_audit_event("SERVER_CONFIG_CHANGE", current_user["username"], current_user["role"],
-                            f"Server configuration updated: {key} = {new_value}")
-
-            self.send_json({"success": True, "message": f"Configuration '{key}' updated to '{new_value}'"})
+                            f"Updated runtime settings: {', '.join(settings)}")
+            self.send_json({"success": True, "count": len(settings), "message": "Runtime settings saved."})
             return
 
         # ---------------------------------------------------------
@@ -1869,44 +2374,15 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                 self.send_error_json("Destination website URL or domain is required")
                 return
 
-            forbidden_keywords = [
-                ("torrent", "P2P / Unauthorized File Sharing"),
-                ("pirate", "Copyright Infringement / P2P"),
-                ("proxy", "Network Proxy / VPN Evasion"),
-                ("vpn-bypass", "Network Tunneling Bypass"),
-                ("gambling", "Gambling / High-Risk Web Content"),
-                ("bet365", "Online Betting Services"),
-                ("crypto", "Unauthorized Cryptomining"),
-                ("mining", "Unauthorized Cryptomining"),
-                ("phish", "Phishing & Credential Harvesting"),
-                ("malware", "Malicious Software / Command & Control"),
-                ("darknet", "Anonymizing Darknet Gateway")
-            ]
+            if not normalize_url_or_domain(target_url):
+                self.send_error_json("Enter a valid destination domain")
+                return
+            matched_reason = check_forbidden_target(target_url)
 
-            matched_reason = None
-            for kw, category in forbidden_keywords:
-                if kw in target_url:
-                    matched_reason = category
-                    break
-
-            fw_rule_06_active = True
-            fw_rule_01_active = True
-            try:
-                with get_db_connection(AUDIT_TICKET_DB_PATH) as fw_conn:
-                    cursor = fw_conn.cursor()
-                    cursor.execute("SELECT rule_name, status FROM firewall_rules WHERE rule_name LIKE '%FW-RULE-01%' OR rule_name LIKE '%FW-RULE-06%'")
-                    for r in cursor.fetchall():
-                        if "FW-RULE-06" in r["rule_name"] and r["status"] == "DISABLED":
-                            fw_rule_06_active = False
-                        elif "FW-RULE-01" in r["rule_name"] and r["status"] == "DISABLED":
-                            fw_rule_01_active = False
-            except Exception:
-                pass
-
-            if matched_reason and fw_rule_06_active:
+            if matched_reason:
                 incident_details = (
                     f"Campus Firewall BLOCKED forbidden web access by {current_user['role']} '{current_user['username']}': "
-                    f"Target '{target_url}' (Category: {matched_reason}). Policy Rule FW-RULE-06 enforced. Packets dropped."
+                    f"Target '{target_url}' (Category: {matched_reason}). Policy Rule FW-RULE-06 enforced. Gateway request denied."
                 )
                 log_audit_event("WEB_FILTER_BLOCKED", current_user["username"], current_user["role"], incident_details)
 
@@ -1918,19 +2394,8 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                     "category": matched_reason,
                     "policy_rule": "FW-RULE-06 (Deny Outbound Prohibited Protocols)",
                     "enforced_policy": "Campus Network Acceptable Use Policy § 4.2",
-                    "action_taken": "DROP_CONNECTION_AND_LOG_INCIDENT",
-                    "message": f"Access Blocked (403 Forbidden): The website '{target_url}' violates campus network security policies ({matched_reason}). The request was dropped by the campus firewall gateway and logged to the Security Audit DB."
-                })
-            elif not fw_rule_01_active:
-                self.send_json({
-                    "success": True,
-                    "blocked": True,
-                    "status_code": 403,
-                    "url": target_url,
-                    "category": "Inbound/Outbound Web Traffic Disabled",
-                    "policy_rule": "FW-RULE-01 (Campus Web Traffic Inactive)",
-                    "action_taken": "DROP_PACKETS_GATEWAY_OFFLINE",
-                    "message": f"Connection Dropped: Campus Web Traffic rule (FW-RULE-01) is currently DISABLED by IT Operations."
+                    "action_taken": "DENY_GATEWAY_REQUEST_AND_LOG_INCIDENT",
+                    "message": f"Access Blocked (403 Forbidden): The website '{target_url}' violates campus network security policies ({matched_reason}). The portal gateway denied the test request and recorded an audit event."
                 })
             else:
                 self.send_json({
@@ -1949,53 +2414,58 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
         # Client-Side Student PC Telemetry Agent Ingestion
         # ---------------------------------------------------------
         elif path == "/api/telemetry/report":
-            hostname = body.get("hostname", "").strip() or "UNKNOWN-HOST"
+            agent_key = os.environ.get("SYSAD_AGENT_KEY")
+            if agent_key:
+                provided_key = self.headers.get("X-SYSAD-Agent-Key", "")
+                trusted = hmac.compare_digest(provided_key.encode("utf-8"), agent_key.encode("utf-8"))
+            else:
+                trusted = ipaddress.ip_address(self.client_address[0]).is_loopback
+            if not trusted:
+                self.send_error_json("A configured telemetry agent key is required", 403)
+                return
+
+            hostname = body.get("hostname", "")
+            if not isinstance(hostname, str) or not hostname.strip():
+                self.send_error_json("Workstation hostname is required")
+                return
+            hostname = hostname.strip()
             mac_address = body.get("mac_address", "00:00:00:00:00:00")
-            ip_address = body.get("ip_address", self.client_address[0])
-            student_username = body.get("student_username", "").strip()
+            ip_address = self.client_address[0]
+            student_username = body.get("student_username") or ""
             os_platform = body.get("os_platform", "Windows")
-            
-            cpu_load = float(body.get("cpu_load", 0.0))
-            ram_used_mb = float(body.get("ram_used_mb", 0.0))
-            ram_total_mb = float(body.get("ram_total_mb", 0.0))
-            ram_usage_pct = float(body.get("ram_usage_pct", 0.0))
-            disk_used_gb = float(body.get("disk_used_gb", 0.0))
-            disk_total_gb = float(body.get("disk_total_gb", 0.0))
-            disk_usage_pct = float(body.get("disk_usage_pct", 0.0))
-            now_iso = datetime.now().isoformat()
-
-            # Dynamically resolve active student session or recent student login
-            resolved_student = None
+            if not isinstance(student_username, str):
+                self.send_error_json("Student username must be text")
+                return
+            automatic_assignment = is_launcher_workstation(hostname, ip_address)
+            student_username = "" if automatic_assignment else student_username.strip()
             try:
-                with get_db_connection(USER_ROLES_DB_PATH) as u_conn:
-                    u_cursor = u_conn.cursor()
-                    u_cursor.execute("""
-                        SELECT username FROM sessions 
-                        WHERE role = 'Student' AND expires_at > ?
-                        ORDER BY created_at DESC LIMIT 1
-                    """, (now_iso,))
-                    act_sess = u_cursor.fetchone()
-                    if act_sess:
-                        resolved_student = act_sess["username"]
-                    else:
-                        u_cursor.execute("""
-                            SELECT username FROM users 
-                            WHERE role = 'Student' AND last_login IS NOT NULL
-                            ORDER BY last_login DESC LIMIT 1
-                        """)
-                        recent_u = u_cursor.fetchone()
-                        if recent_u:
-                            resolved_student = recent_u["username"]
-            except Exception:
-                pass
+                cpu_load = float(body.get("cpu_load", 0.0))
+                ram_used_mb = float(body.get("ram_used_mb", 0.0))
+                ram_total_mb = float(body.get("ram_total_mb", 0.0))
+                ram_usage_pct = float(body.get("ram_usage_pct", 0.0))
+                disk_used_gb = float(body.get("disk_used_gb", 0.0))
+                disk_total_gb = float(body.get("disk_total_gb", 0.0))
+                disk_usage_pct = float(body.get("disk_usage_pct", 0.0))
+            except (TypeError, ValueError, OverflowError):
+                self.send_error_json("Telemetry metrics must be numeric")
+                return
+            if not all(0 <= metric <= 100 for metric in (cpu_load, ram_usage_pct, disk_usage_pct)) or not all(
+                math.isfinite(metric) and metric >= 0
+                for metric in (ram_used_mb, ram_total_mb, disk_used_gb, disk_total_gb)
+            ):
+                self.send_error_json("Telemetry metrics are outside their valid ranges")
+                return
+            now = datetime.now()
+            now_iso = now.isoformat()
 
-            if resolved_student and (not student_username or student_username in ("alex.student", "UNKNOWN", "")):
-                student_username = resolved_student
-
-            if not student_username:
-                student_username = "alex.student"
-
-            print(f"[TELEMETRY AGENT] Heartbeat from '{hostname}' (Student: {student_username}) | CPU: {cpu_load:.1f}% | RAM: {ram_usage_pct:.1f}% | Disk: {disk_usage_pct:.1f}%")
+            signed_in_user = None
+            local_user = ""
+            if automatic_assignment:
+                with get_db_connection(USER_ROLES_DB_PATH) as conn:
+                    signed_in_user = latest_local_portal_user(active_portal_sessions(conn, now))
+                local_user = f" | {format_portal_user(signed_in_user)}"
+            print(f"[TELEMETRY AGENT] Heartbeat from {hostname} | CPU: {cpu_load:.1f}% | "
+                  f"RAM: {ram_usage_pct:.1f}% | Disk: {disk_usage_pct:.1f}%{local_user}", flush=True)
 
             with get_db_connection(AUDIT_TICKET_DB_PATH) as conn:
                 cursor = conn.cursor()
@@ -2009,7 +2479,8 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                     ON CONFLICT(hostname) DO UPDATE SET
                         mac_address=excluded.mac_address,
                         ip_address=excluded.ip_address,
-                        student_username=excluded.student_username,
+                        student_username=CASE WHEN ? THEN excluded.student_username
+                            ELSE COALESCE(NULLIF(excluded.student_username, ''), student_pc_telemetry.student_username) END,
                         os_platform=excluded.os_platform,
                         cpu_load=excluded.cpu_load,
                         ram_used_mb=excluded.ram_used_mb,
@@ -2023,85 +2494,111 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                 """, (
                     hostname, mac_address, ip_address, student_username, os_platform,
                     cpu_load, ram_used_mb, ram_total_mb, ram_usage_pct,
-                    disk_used_gb, disk_total_gb, disk_usage_pct, now_iso
+                    disk_used_gb, disk_total_gb, disk_usage_pct, now_iso, automatic_assignment
                 ))
                 conn.commit()
 
             # High Resource Warning Check
             if cpu_load > 85.0 or ram_usage_pct > 90.0:
-                log_audit_event("HIGH_RESOURCE_USAGE", student_username, "Student",
-                                f"Workstation '{hostname}' exceeded safe threshold: CPU {cpu_load:.1f}%, RAM {ram_usage_pct:.1f}%",
-                                ip_address)
+                details = (f"Workstation '{hostname}' exceeded safe threshold: "
+                           f"CPU {cpu_load:.1f}%, RAM {ram_usage_pct:.1f}%{local_user}")
+                log_audit_event("HIGH_RESOURCE_USAGE", TELEMETRY_AUDIT_ACTOR, TELEMETRY_AUDIT_ROLE,
+                                details, ip_address)
 
-            self.send_json({
+            response = {
                 "success": True,
                 "message": f"Telemetry heartbeat recorded for '{hostname}'",
                 "student_username": student_username,
                 "timestamp": now_iso
-            })
+            }
+            # Only expose account presence to local native clients.
+            local_hosts = ("127.0.0.1", "localhost", "[::1]")
+            host = self.headers.get("Host", "").lower()
+            if automatic_assignment and self.headers.get("Origin") is None and host in (
+                *local_hosts, *(f"{name}:{self.server.server_port}" for name in local_hosts)
+            ):
+                response["signed_in_user"] = signed_in_user
+            self.send_json(response)
             return
 
         # ---------------------------------------------------------
         # Dynamic Workstation Binding (When student opens dashboard)
         # ---------------------------------------------------------
         elif path == "/api/telemetry/bind-student":
-            if not current_user:
-                self.send_error_json("Unauthorized", 401)
+            if not current_user or current_user["role"] != "Student":
+                self.send_error_json("Student account required", 403)
                 return
-            username = current_user.get("username", "").strip()
-            client_ip = self.client_address[0]
+            username = current_user["username"]
             with get_db_connection(AUDIT_TICKET_DB_PATH) as conn:
-                cursor = conn.cursor()
-                if client_ip in ("127.0.0.1", "localhost", "::1"):
-                    cursor.execute("""
-                        UPDATE student_pc_telemetry
-                        SET student_username = ?, last_heartbeat = ?, status = 'ONLINE'
-                        WHERE ip_address IN ('127.0.0.1', 'localhost', '::1')
-                           OR hostname = ?
-                    """, (username, datetime.now().isoformat(), socket.gethostname()))
-                else:
-                    cursor.execute("""
-                        UPDATE student_pc_telemetry
-                        SET student_username = ?, last_heartbeat = ?, status = 'ONLINE'
-                        WHERE ip_address = ?
-                    """, (username, datetime.now().isoformat(), client_ip))
-                conn.commit()
+                conn.execute("""
+                    UPDATE student_pc_telemetry
+                    SET student_username = ?
+                    WHERE ip_address = ? AND COALESCE(student_username, '') = ''
+                """, (username, self.client_address[0]))
             self.send_json({"success": True, "student_username": username})
             return
 
         # ---------------------------------------------------------
-        # Admin Forbidden Websites Management (Add, Suspend, Delete)
+        # Admin Forbidden Websites Management
         # ---------------------------------------------------------
-        elif path == "/api/network/forbidden-urls/create":
+        elif path in ("/api/network/forbidden-urls/create", "/api/network/forbidden-urls/update"):
             if not current_user or current_user["role"] != "Administrator":
                 self.send_error_json("Access Denied: Only Administrators can configure forbidden web filter rules", 403)
                 return
 
-            raw_input = body.get("domain_pattern", "").strip()
-            domain_pattern = normalize_url_or_domain(raw_input) or raw_input.lower()
-            category = body.get("category", "Restricted Web Content").strip()
-            reason = body.get("reason", "Prohibited by Administrator").strip()
+            updating = path.endswith("/update")
+            rule_id = body.get("id")
+            raw_input = body.get("domain_pattern", "")
+            category = body.get("category", "Restricted Web Content")
+            reason = body.get("reason", "Prohibited by Administrator")
 
-            if not domain_pattern:
-                self.send_error_json("Domain pattern or URL string is required")
+            if updating and (type(rule_id) is not int or not 1 <= rule_id <= 2147483647):
+                self.send_error_json("Valid rule ID is required")
                 return
+            if not all(isinstance(value, str) for value in (raw_input, category, reason)):
+                self.send_error_json("Domain or keyword, category, and reason must be text")
+                return
+            domain_pattern = browser_filter_pattern(raw_input)
+            if not domain_pattern:
+                self.send_error_json("Enter a valid website domain, URL, or keyword")
+                return
+            category = category.strip() or "Restricted Web Content"
+            reason = reason.strip()
 
             now_str = datetime.now().isoformat()
             try:
                 with get_db_connection(AUDIT_TICKET_DB_PATH) as conn:
-                    cursor = conn.cursor()
-                    cursor.execute("""
-                        INSERT INTO forbidden_websites (domain_pattern, category, reason, status, added_by, created_at, updated_at)
-                        VALUES (?, ?, ?, 'ACTIVE', ?, ?, ?)
-                    """, (domain_pattern, category, reason, current_user["username"], now_str, now_str))
-                    conn.commit()
+                    if updating:
+                        conn.execute("BEGIN IMMEDIATE")
+                        previous = conn.execute(
+                            "SELECT domain_pattern, category, reason FROM forbidden_websites WHERE id = ?", (rule_id,)
+                        ).fetchone()
+                        if previous is None:
+                            self.send_error_json("Rule not found", 404)
+                            return
+                        conn.execute("""
+                            UPDATE forbidden_websites SET domain_pattern = ?, category = ?, reason = ?, updated_at = ?
+                            WHERE id = ?
+                        """, (domain_pattern, category, reason, now_str, rule_id))
+                    else:
+                        conn.execute("""
+                            INSERT INTO forbidden_websites (domain_pattern, category, reason, status, added_by, created_at, updated_at)
+                            VALUES (?, ?, ?, 'ACTIVE', ?, ?, ?)
+                        """, (domain_pattern, category, reason, current_user["username"], now_str, now_str))
             except sqlite3.IntegrityError:
                 self.send_error_json(f"Rule for '{domain_pattern}' already exists", 400)
                 return
 
-            log_audit_event("FORBIDDEN_URL_ADDED", current_user["username"], "Administrator",
-                            f"Added prohibited web filter rule: '{domain_pattern}' (Category: {category})")
-            self.send_json({"success": True, "message": f"Successfully added '{domain_pattern}' to active forbidden web filter"})
+            if updating:
+                log_audit_event("FORBIDDEN_URL_UPDATED", current_user["username"], "Administrator",
+                                f"Updated rule #{rule_id}: domain {previous['domain_pattern']!r} to {domain_pattern!r}, "
+                                f"category {previous['category']!r} to {category!r}, "
+                                f"reason {previous['reason']!r} to {reason!r}")
+                self.send_browser_rule_change(f"Updated rule for '{domain_pattern}'")
+            else:
+                log_audit_event("FORBIDDEN_URL_ADDED", current_user["username"], "Administrator",
+                                f"Added prohibited web filter rule: '{domain_pattern}' (Category: {category})")
+                self.send_browser_rule_change(f"Added '{domain_pattern}' to the active web filter")
             return
 
         elif path == "/api/network/forbidden-urls/toggle-status":
@@ -2129,7 +2626,7 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
 
             log_audit_event("FORBIDDEN_URL_STATUS_CHANGED", current_user["username"], "Administrator",
                             f"Rule '{rule_row['domain_pattern']}' transitioned to {new_status}")
-            self.send_json({"success": True, "message": f"Rule for '{rule_row['domain_pattern']}' is now {new_status}"})
+            self.send_browser_rule_change(f"Rule for '{rule_row['domain_pattern']}' is now {new_status}")
             return
 
         elif path == "/api/network/forbidden-urls/delete":
@@ -2155,7 +2652,7 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
 
             log_audit_event("FORBIDDEN_URL_DELETED", current_user["username"], "Administrator",
                             f"Deleted prohibited web filter rule: '{rule_row['domain_pattern']}'")
-            self.send_json({"success": True, "message": f"Deleted rule for '{rule_row['domain_pattern']}'"})
+            self.send_browser_rule_change(f"Deleted rule for '{rule_row['domain_pattern']}'")
             return
 
         # Outcome 3: Revoke Session Token (Immediate Token Invalidation)
@@ -2164,20 +2661,26 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                 self.send_error_json("Unauthorized: Admin or IT Staff role required", 403)
                 return
 
-            target_token = body.get("token", "").strip()
-            if not target_token:
-                self.send_error_json("Session token is required", 400)
+            reference = body.get("session_reference", "")
+            if not isinstance(reference, str) or not re.fullmatch(r"[a-f0-9]{64}", reference):
+                self.send_error_json("Session reference is required", 400)
                 return
 
             with get_db_connection(USER_ROLES_DB_PATH) as conn:
                 cursor = conn.cursor()
-                cursor.execute("SELECT username, role FROM sessions WHERE token = ?", (target_token,))
+                conn.create_function("session_reference", 1, session_reference)
+                cursor.execute("""
+                    SELECT s.token, u.username, u.role
+                    FROM sessions s JOIN users u ON s.user_id = u.id
+                    WHERE session_reference(s.token) = ?
+                      AND (? = 'Administrator' OR u.role != 'Administrator')
+                """, (reference, current_user["role"]))
                 target_session = cursor.fetchone()
                 if not target_session:
                     self.send_error_json("Session not found or already terminated", 404)
                     return
 
-                cursor.execute("DELETE FROM sessions WHERE token = ?", (target_token,))
+                cursor.execute("DELETE FROM sessions WHERE token = ?", (target_session["token"],))
                 conn.commit()
 
             log_audit_event("TOKEN_REVOKED", current_user["username"], current_user["role"],
@@ -2201,26 +2704,228 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_error_json(f"Error serving file: {str(e)}", 500)
 
 class ReusableThreadingServer(http.server.ThreadingHTTPServer):
-    allow_reuse_address = True
+    allow_reuse_address = os.name != "nt"
     daemon_threads = True
 
-def run_server(host=None, port=PORT):
-    init_databases()
-    bind_host = host or os.environ.get("SYSAD_HOST", "0.0.0.0")
-    server_address = (bind_host, port)
-    try:
-        httpd = ReusableThreadingServer(server_address, SysadRequestHandler)
-    except OSError as e:
-        print(f"\n[ERROR] Could not bind to {bind_host}:{port} -> {e}")
-        print("Another process may already be using port 8000.")
-        print("Please close any other command prompt running app.py and try again.\n")
-        raise e
+    def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
-    print(f"============================================================")
-    print(f" Centralized Portal (SYSAD System) running at:")
-    print(f" http://127.0.0.1:{port}")
-    print(f"============================================================")
-    httpd.serve_forever()
+def running_portal(host, port):
+    for _ in range(5):
+        with closing(http.client.HTTPConnection(host, port, timeout=0.4)) as connection:
+            try:
+                connection.request("GET", "/api/health")
+                response = connection.getresponse()
+                payload = json.loads(response.read(4096)) if response.status == 200 else None
+                if isinstance(payload, dict) and payload.get("service") == "SYSAD":
+                    return payload
+            except (OSError, ValueError, http.client.HTTPException):
+                pass
+        time.sleep(0.2)
+    return None
+
+
+def open_portal(url):
+    if not os.environ.get("SYSAD_NO_BROWSER"):
+        webbrowser.open(url)
+
+
+def local_agent_status():
+    hostname = os.environ.get("SYSAD_LOCAL_WORKSTATION") or socket.gethostname()
+    database_uri = Path(AUDIT_TICKET_DB_PATH).resolve().as_uri() + "?mode=ro"
+    try:
+        with closing(sqlite3.connect(database_uri, uri=True, timeout=1)) as conn:
+            heartbeat = conn.execute("""
+                SELECT last_heartbeat, cpu_load, ram_usage_pct, disk_usage_pct
+                FROM student_pc_telemetry
+                WHERE hostname = ? COLLATE NOCASE AND ip_address IN ('127.0.0.1', '::1')
+            """, (hostname,)).fetchone()
+    except sqlite3.Error:
+        return "Telemetry agent: heartbeat status unavailable"
+    if not heartbeat:
+        return f"Telemetry agent ({hostname}): waiting for its first heartbeat"
+
+    timestamp, cpu, ram, disk = heartbeat
+    age = telemetry_heartbeat_age(timestamp, datetime.now())
+    if not math.isfinite(age):
+        return f"Telemetry agent ({hostname}): heartbeat time unavailable"
+    if age > TELEMETRY_HEARTBEAT_TIMEOUT_SECONDS:
+        return f"Telemetry agent ({hostname}): no recent heartbeat (last seen {int(age)}s ago)"
+    return (f"Telemetry agent ({hostname}): reporting | heartbeat {int(age)}s ago | "
+            f"CPU {cpu:.1f}% | RAM {ram:.1f}% | Disk {disk:.1f}%")
+
+
+def local_portal_user_status():
+    database_uri = Path(USER_ROLES_DB_PATH).resolve().as_uri() + "?mode=ro"
+    try:
+        with closing(sqlite3.connect(database_uri, uri=True, timeout=1)) as conn:
+            conn.row_factory = sqlite3.Row
+            sessions = active_portal_sessions(conn, datetime.now())
+    except sqlite3.Error:
+        return "Portal user: status unavailable"
+    return format_portal_user(latest_local_portal_user(sessions))
+
+
+def format_portal_user(user):
+    if user is None:
+        return "Portal user: signed out"
+    return f"Portal user: {user['username']!r} ({user['role']})"
+
+
+def show_telemetry_audit_actor(entry):
+    # The stored record identifies the alert source. Display the captured
+    # account in the audit table when the heartbeat recorded one.
+    captured = None
+    if (entry["actor_username"], entry["actor_role"]) == (TELEMETRY_AUDIT_ACTOR, TELEMETRY_AUDIT_ROLE):
+        captured = re.fullmatch(
+            r"(Workstation '[^\r\n]*' exceeded safe threshold: CPU \d+\.\d%, RAM \d+\.\d%)"
+            r""" \| Portal user: ('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*") \((Student|IT Staff|Administrator)\)""",
+            entry["details"],
+        )
+    if captured:
+        metrics, username, role = captured.groups()
+        try:
+            entry["actor_username"] = ast.literal_eval(username)
+        except (SyntaxError, ValueError):
+            return
+        entry["actor_role"] = role
+        entry["details"] = f"{metrics} | Alert source: {TELEMETRY_AUDIT_ACTOR}"
+    elif entry["actor_role"] == "Student":
+        # Older telemetry alerts used a student label without a confirmed session.
+        entry["actor_username"] = TELEMETRY_AUDIT_ACTOR
+        entry["actor_role"] = TELEMETRY_AUDIT_ROLE
+
+
+def watch_running_portal(host, port):
+    print("Watching the running portal. Press Ctrl+C to close this window.", flush=True)
+    try:
+        while True:
+            print(f"[{datetime.now():%H:%M:%S}] SYSAD is running | {local_portal_user_status()} | "
+                  f"{local_agent_status()}", flush=True)
+            time.sleep(10)
+            existing = running_portal(host, port)
+            if not existing or existing.get("instance") != PORTAL_INSTANCE:
+                print("This SYSAD instance is no longer responding.")
+                return
+    except KeyboardInterrupt:
+        print("\nStatus monitor closed. SYSAD is still running in its original process.")
+
+
+def start_local_agent():
+    node = shutil.which("node")
+    command = (
+        [node, os.path.join(BASE_DIR, "student_agent", "agent.js")] if node
+        else [sys.executable, "-B", os.path.join(BASE_DIR, "student_agent", "agent.py")]
+    )
+    return subprocess.Popen(command, cwd=BASE_DIR, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def stop_local_portal(port=PORT):
+    host = os.environ.get("SYSAD_HOST", "127.0.0.1")
+    if host == "0.0.0.0":
+        host = "127.0.0.1"
+    portal = running_portal(host, port)
+    if not portal:
+        print(f"No SYSAD portal responded at http://{host}:{port}.")
+        return 0
+
+    profiles = {PORTAL_INSTANCE}
+    for data_dir in ("data", os.path.join(".sysad-demo", "data")):
+        path = os.path.normcase(os.path.realpath(os.path.join(BASE_DIR, data_dir, "user_roles.db")))
+        profiles.add(hashlib.sha256(path.encode("utf-8")).hexdigest())
+    if portal.get("instance") not in profiles:
+        print("The running SYSAD portal belongs to a different project or data profile.", file=sys.stderr)
+        return 1
+    if os.name != "nt":
+        print("Use Ctrl+C in the SYSAD server terminal to stop it.", file=sys.stderr)
+        return 1
+
+    try:
+        address = socket.gethostbyname(host)
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", r"""
+$ErrorActionPreference = 'Stop'
+$listeners = @(Get-NetTCPConnection -LocalPort ([int]$env:SYSAD_STOP_PORT) -State Listen -ErrorAction SilentlyContinue |
+    Where-Object { $_.LocalAddress -in @($env:SYSAD_STOP_ADDRESS, '0.0.0.0') })
+if ($listeners.Count -ne 1) {
+    Write-Error 'Could not identify a single local SYSAD listener.'
+}
+$owner = Get-CimInstance Win32_Process -Filter "ProcessId = $($listeners[0].OwningProcess)"
+if (!$owner -or $owner.CommandLine -notmatch '(?:^|\s)(?:app\.py|"app\.py")\s+--launch(?:\s+--watch)?\s*$') {
+    Write-Error 'The listener was not started by start_system.bat.'
+}
+& "$env:SystemRoot\System32\taskkill.exe" /PID $owner.ProcessId /T /F
+exit $LASTEXITCODE
+"""],
+            env={**os.environ, "SYSAD_STOP_PORT": str(port), "SYSAD_STOP_ADDRESS": address},
+            check=False,
+        )
+    except OSError as error:
+        print(f"Could not stop SYSAD: {error}", file=sys.stderr)
+        return 1
+    if result.returncode:
+        return result.returncode
+    if running_portal(host, port):
+        print(f"SYSAD is still responding at http://{host}:{port}.", file=sys.stderr)
+        return 1
+    print("SYSAD and its launcher processes stopped.")
+    return 0
+
+
+def run_server(host=None, port=PORT, launch=False, watch=False):
+    bind_host = host or os.environ.get("SYSAD_HOST", "127.0.0.1")
+    browser_host = "127.0.0.1" if bind_host == "0.0.0.0" else bind_host
+    portal_url = f"http://{browser_host}:{port}"
+    try:
+        server = ReusableThreadingServer((bind_host, port), SysadRequestHandler)
+    except OSError as error:
+        port_in_use = error.errno == errno.EADDRINUSE or getattr(error, "winerror", None) in (10013, 10048)
+        if not port_in_use:
+            print(f"Could not start SYSAD at {portal_url}: {error}", file=sys.stderr)
+            return 1
+        existing = running_portal(browser_host, port)
+        if existing and existing.get("instance") == PORTAL_INSTANCE:
+            print(f"SYSAD is already running at {portal_url}.")
+            if launch:
+                open_portal(portal_url)
+                if watch:
+                    watch_running_portal(browser_host, port)
+            return 0
+        if existing:
+            print(f"Another SYSAD profile is using port {port}. Close it before starting this profile.", file=sys.stderr)
+        else:
+            print(f"Port {port} is in use or has not been released yet. Close the previous server and try again.",
+                  file=sys.stderr)
+        return 1
+
+    with server:
+        init_databases()
+        publish_browser_rule_snapshot()
+        agent = None
+        try:
+            if launch:
+                try:
+                    agent = start_local_agent()
+                    print("Local telemetry agent started. Waiting for its first heartbeat.", flush=True)
+                except OSError as error:
+                    print(f"SYSAD is running, but the local telemetry agent could not start: {error}", file=sys.stderr)
+                open_portal(portal_url)
+            print(f"SYSAD is running at {portal_url}. Press Ctrl+C to stop it.", flush=True)
+            if launch:
+                print(local_portal_user_status(), flush=True)
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print("\nSYSAD stopped.")
+        finally:
+            if agent and agent.poll() is None:
+                agent.terminate()
+                agent.wait()
+    return 0
 
 if __name__ == "__main__":
-    run_server()
+    if sys.argv[1:] == ["--stop"]:
+        raise SystemExit(stop_local_portal())
+    raise SystemExit(run_server(launch="--launch" in sys.argv[1:], watch="--watch" in sys.argv[1:]))

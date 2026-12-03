@@ -57,6 +57,12 @@ async function apiCall(endpoint, method = 'GET', body = null, showErrorToast = t
     }
 
     if (!response.ok) {
+      if (response.status === 401 && endpoint !== '/api/auth/login' && authToken) {
+        clearSession();
+      } else if (data.error === 'Update your password before continuing.' && currentUser && !currentUser.must_rotate_password) {
+        currentUser.must_rotate_password = 1;
+        renderRoleDashboard();
+      }
       throw new Error(data.error || 'Request failed');
     }
     return data;
@@ -81,7 +87,7 @@ async function verifySession() {
       }
       renderRoleDashboard();
     } else {
-      showLoginView();
+      clearSession();
     }
   } catch (err) {
     showLoginView();
@@ -91,19 +97,50 @@ async function verifySession() {
 async function handleManualLogin(e) {
   e.preventDefault();
   const username = document.getElementById('login-username').value.trim();
-  const password = document.getElementById('login-password').value.trim();
+  const password = document.getElementById('login-password').value;
   await performLogin(username, password);
 }
 
 function toggleLoginRegister(view) {
   const loginCard = document.getElementById('card-login-view');
   const regCard = document.getElementById('card-register-view');
-  if (view === 'register') {
-    if (loginCard) loginCard.style.display = 'none';
-    if (regCard) regCard.style.display = 'block';
-  } else {
-    if (regCard) regCard.style.display = 'none';
-    if (loginCard) loginCard.style.display = 'block';
+  const forgotCard = document.getElementById('card-forgot-view');
+  loginCard.style.display = view === 'login' ? 'block' : 'none';
+  regCard.style.display = view === 'register' ? 'block' : 'none';
+  forgotCard.style.display = view === 'forgot' ? 'block' : 'none';
+  document.getElementById('forgot-password-form').reset();
+  if (view === 'forgot') {
+    const username = document.getElementById('recovery-username');
+    username.value = document.getElementById('login-username').value.trim();
+    (username.value ? document.getElementById('recovery-code') : username).focus();
+  }
+}
+
+async function handleForgotPassword(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const username = document.getElementById('recovery-username').value.trim();
+  const code = document.getElementById('recovery-code').value.trim();
+  const new_password = document.getElementById('recovery-password').value;
+  if (new_password !== document.getElementById('recovery-confirm').value) {
+    showToast('The new passwords do not match.', 'warning');
+    return;
+  }
+
+  const submit = form.querySelector('button[type="submit"]');
+  submit.disabled = true;
+  try {
+    const result = await apiCall('/api/auth/reset-password', 'POST', { username, code, new_password });
+    toggleLoginRegister('login');
+    document.getElementById('login-username').value = username;
+    const password = document.getElementById('login-password');
+    password.value = '';
+    password.focus();
+    showToast(result.message, 'success');
+  } catch (err) {
+    // apiCall displays the error.
+  } finally {
+    submit.disabled = false;
   }
 }
 
@@ -176,14 +213,20 @@ async function handleLogout() {
     }
   } catch (e) {}
 
+  clearSession();
+  showToast('You have been signed out from the Centralized Portal.', 'info');
+}
+
+function clearSession() {
   authToken = null;
   currentUser = null;
   localStorage.removeItem('sysad_token');
-  showToast('You have been signed out from the Centralized Portal.', 'info');
+  document.querySelectorAll('.modal-overlay.open').forEach(modal => closeModal(modal.id));
   showLoginView();
 }
 
 function showLoginView() {
+  document.getElementById('view-password-rotation').style.display = 'none';
   if (telemetryInterval) {
     clearInterval(telemetryInterval);
     telemetryInterval = null;
@@ -222,7 +265,7 @@ function renderRoleDashboard() {
   currentUser.full_name = cleanDisplayName;
   document.getElementById('user-profile-badge').innerHTML = `
     <span class="role-badge ${roleClean}">${currentUser.role}</span>
-    <span style="font-size:0.85rem; font-weight:600;">${cleanDisplayName}</span>
+    <span style="font-size:0.85rem; font-weight:600;">${escapeHtml(cleanDisplayName)}</span>
   `;
 
   // Hide all dashboards first
@@ -230,7 +273,14 @@ function renderRoleDashboard() {
   document.getElementById('dashboard-itstaff').style.display = 'none';
   document.getElementById('dashboard-admin').style.display = 'none';
 
-  // Switch to the respective dashboard
+  const requiresRotation = Boolean(currentUser.must_rotate_password);
+  document.getElementById('view-password-rotation').style.display = requiresRotation ? 'block' : 'none';
+  if (requiresRotation) {
+    if (telemetryInterval) clearInterval(telemetryInterval);
+    telemetryInterval = null;
+    return;
+  }
+
   switch (currentUser.role) {
     case 'Student':
       document.getElementById('dashboard-student').style.display = 'block';
@@ -260,17 +310,10 @@ function renderRoleDashboard() {
 async function loadStudentData() {
   if (!currentUser) return;
 
-  // Automatically bind currently active student to workstation telemetry
-  try {
-    apiCall('/api/telemetry/bind-student', 'POST', { username: currentUser.username });
-  } catch (e) {}
-
   // Welcome banner & account status
   document.getElementById('student-welcome-msg').innerText =
     `Logged in as ${currentUser.full_name} • Department: ${currentUser.department || 'Information Technology'}`;
   document.getElementById('student-lifecycle-status').innerText = currentUser.status.toUpperCase();
-  const tokenDisplay = document.getElementById('student-token-display');
-  if (tokenDisplay) tokenDisplay.innerText = authToken;
 
   // Check student RBAC permissions (Single Account & Role Enforcement)
   if (currentUser.permissions) {
@@ -330,10 +373,10 @@ async function loadStudentData() {
         tr.innerHTML = `
           <td style="font-family:monospace; font-weight:700; color:var(--accent-cyan);">${t.ticket_code}</td>
           <td><strong>${escapeHtml(t.title)}</strong><div style="font-size:0.75rem; color:var(--text-muted);">${escapeHtml(t.description)}</div></td>
-          <td>${t.category}</td>
+          <td>${escapeHtml(t.category)}</td>
           <td><span class="badge ${priBadge}">${t.priority}</span></td>
           <td><span class="badge" style="background:#243452;">${t.status}</span></td>
-          <td>${t.assigned_to || 'Pending Triage'}</td>
+          <td>${escapeHtml(t.assigned_to || 'Pending Triage')}</td>
           <td style="font-size:0.78rem; color:${t.resolution_notes ? 'var(--accent-green)' : 'var(--text-muted)'};">${t.resolution_notes ? escapeHtml(t.resolution_notes) : 'In Queue / Investigation'}</td>
           <td style="font-size:0.75rem; color:var(--text-muted);">${formatDateTime(t.updated_at)}</td>
         `;
@@ -342,13 +385,9 @@ async function loadStudentData() {
     }
   } catch (err) {}
 
-  // Load workstation telemetry
-  try {
-    await loadStudentWorkstations();
-  } catch (e) {}
-
-  // Start continuous real-time telemetry polling for student agent widget
-  startStudentTelemetryPolling();
+  if (currentUser?.role === 'Student' && !currentUser.must_rotate_password) {
+    startStudentTelemetryPolling();
+  }
 
   // Check and display security violation notices for this student
   try {
@@ -475,12 +514,14 @@ function switchAdminView(viewId) {
   document.getElementById('admin-view-monitoring').style.display = viewId === 'monitoring' ? 'block' : 'none';
   document.getElementById('admin-view-directory').style.display = viewId === 'directory' ? 'block' : 'none';
   document.getElementById('admin-view-ledger').style.display = viewId === 'ledger' ? 'block' : 'none';
+  document.getElementById('admin-view-operations').style.display = viewId === 'operations' ? 'block' : 'none';
   document.getElementById('admin-view-audit').style.display = viewId === 'audit' ? 'block' : 'none';
 
   if (viewId === 'rbac') loadRbacMatrix();
   else if (viewId === 'monitoring') { loadAlerts(); loadMaintenance(); fetchTelemetry(); }
   else if (viewId === 'directory') loadUsers();
   else if (viewId === 'ledger') loadTickets();
+  else if (viewId === 'operations') { loadForbiddenUrls(); loadServerConfig(); }
   else if (viewId === 'audit') loadAuditLogs();
 }
 
@@ -526,7 +567,7 @@ async function handleProblemReport(e, role = 'student') {
 // Password Updates (Process 1.0)
 async function handlePasswordUpdate(e, role = 'student') {
   e.preventDefault();
-  const prefix = 'student-pw';
+  const prefix = role === 'rotation' ? 'rotation-pw' : 'student-pw';
   const old_password = document.getElementById(`${prefix}-old`).value;
   const new_password = document.getElementById(`${prefix}-new`).value;
 
@@ -535,6 +576,7 @@ async function handlePasswordUpdate(e, role = 'student') {
     showToast(res.message, 'success');
     document.getElementById(`${prefix}-old`).value = '';
     document.getElementById(`${prefix}-new`).value = '';
+    await verifySession();
   } catch (err) {}
 }
 
@@ -579,10 +621,10 @@ function renderPrioritizedQueue(tbody, tickets) {
         <div style="font-weight:600;">${escapeHtml(t.title)}</div>
         <div style="font-size:0.75rem; color:var(--text-muted);">${escapeHtml(t.description)}</div>
       </td>
-      <td>${t.category}</td>
+      <td>${escapeHtml(t.category)}</td>
       <td>${escapeHtml(t.submitted_by_name)}</td>
       <td><span class="badge" style="background:#243452;">${t.status}</span></td>
-      <td><strong>${t.assigned_to}</strong></td>
+      <td><strong>${escapeHtml(t.assigned_to)}</strong></td>
       <td style="font-size:0.78rem; max-width:200px;">${t.resolution_notes ? escapeHtml(t.resolution_notes) : '<em style="color:var(--text-muted);">None</em>'}</td>
       <td>
         ${isResolved 
@@ -710,6 +752,8 @@ function renderUsersTable(tbody, users, canDelete) {
                         u.status === 'Aging' ? 'badge-aging' : 'badge-suspended';
     const roleClean = u.role.replace(/\s+/g, '-');
     const cleanUserFullName = (u.full_name || '').replace(/\s*\(SysAdmin\)/gi, '').trim();
+    const canIssueReset = u.id !== currentUser?.user_id && ['Active', 'Aging'].includes(u.status)
+      && (currentUser?.role === 'Administrator' || (currentUser?.role === 'IT Staff' && u.role === 'Student'));
 
     tr.innerHTML = `
       <td>#${u.id}</td>
@@ -736,20 +780,54 @@ function renderUsersTable(tbody, users, canDelete) {
             <button class="btn btn-danger btn-sm" onclick="rejectStudentRegistration(${u.id}, '${escapeHtml(u.username)}')" style="padding:0.25rem 0.55rem; font-size:0.75rem;" title="Reject Registration">✕ Reject</button>
           </div>
         ` : `
-          <div style="display:flex; gap:0.35rem; align-items:center;">
+          <div style="display:flex; gap:0.35rem; align-items:center; flex-wrap:wrap;">
             <select style="width:115px; padding:0.25rem 0.4rem; font-size:0.75rem;" onchange="updateUserLifecycle(${u.id}, this.value)">
               <option value="Active" ${u.status === 'Active' ? 'selected' : ''}>Active</option>
               <option value="Aging" ${u.status === 'Aging' ? 'selected' : ''}>Aging</option>
               <option value="Suspended" ${u.status === 'Suspended' ? 'selected' : ''}>Suspended</option>
               <option value="Pending Approval" ${u.status === 'Pending Approval' ? 'selected' : ''}>Pending</option>
             </select>
+            ${canIssueReset ? '<button type="button" class="btn btn-secondary btn-sm" data-issue-reset>Issue Reset Code</button>' : ''}
             ${canDelete ? `<button class="btn btn-danger btn-sm" onclick="deleteUserAccount(${u.id}, '${u.username}')" title="Delete Account">🗑️</button>` : ''}
           </div>
         `}
       </td>
     `;
+    tr.querySelector('[data-issue-reset]')?.addEventListener('click', event => issueRecoveryCode(u, event.currentTarget));
     tbody.appendChild(tr);
   });
+}
+
+async function issueRecoveryCode(user, button) {
+  if (!confirm(`Issue a new password recovery code for '${user.username}'?`)) return;
+  const issuingSession = authToken;
+  button.disabled = true;
+  try {
+    const result = await apiCall('/api/directory/issue-password-reset', 'POST', { user_id: user.id });
+    if (authToken !== issuingSession) return;
+    document.getElementById('issued-reset-details').textContent =
+      `Give this code to ${user.username} privately. It expires in ${result.expires_in_minutes} minutes and can be used once from Forgot password?`;
+    const field = document.getElementById('issued-reset-code');
+    field.value = result.code;
+    document.getElementById('modal-password-reset').classList.add('open');
+    field.select();
+  } catch (err) {
+    // apiCall displays the error.
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function copyRecoveryCode() {
+  const field = document.getElementById('issued-reset-code');
+  if (!field.value) return;
+  try {
+    await navigator.clipboard.writeText(field.value);
+    showToast('Recovery code copied.', 'success');
+  } catch (err) {
+    field.select();
+    showToast('Copy the selected recovery code.', 'info');
+  }
 }
 
 async function approveStudentRegistration(userId, username) {
@@ -853,21 +931,23 @@ async function fetchTelemetry() {
   try {
     const res = await apiCall('/api/monitoring/telemetry', 'GET', null, false);
     const tel = res.telemetry;
+    const displayPercent = value => value == null ? 'Unavailable' : `${value}%`;
+    const barPercent = value => `${value ?? 0}%`;
 
     // IT Staff dashboard telemetry updates
     const itCpu = document.getElementById('it-stat-cpu');
-    if (itCpu) itCpu.innerText = `${tel.cpu_percent}%`;
+    if (itCpu) itCpu.innerText = displayPercent(tel.cpu_percent);
     const itDisk = document.getElementById('it-stat-disk');
     if (itDisk) itDisk.innerText = `${tel.disk_percent}%`;
     const itLiveCpu = document.getElementById('it-live-cpu-val');
     if (itLiveCpu) {
-      itLiveCpu.innerText = `${tel.cpu_percent}%`;
-      document.getElementById('it-live-cpu-bar').style.width = `${tel.cpu_percent}%`;
+      itLiveCpu.innerText = displayPercent(tel.cpu_percent);
+      document.getElementById('it-live-cpu-bar').style.width = barPercent(tel.cpu_percent);
     }
     const itLiveRam = document.getElementById('it-live-ram-val');
     if (itLiveRam) {
-      itLiveRam.innerText = `${tel.ram_percent}%`;
-      document.getElementById('it-live-ram-bar').style.width = `${tel.ram_percent}%`;
+      itLiveRam.innerText = displayPercent(tel.ram_percent);
+      document.getElementById('it-live-ram-bar').style.width = barPercent(tel.ram_percent);
     }
     const itLiveDisk = document.getElementById('it-live-disk-val');
     if (itLiveDisk) {
@@ -878,13 +958,13 @@ async function fetchTelemetry() {
     // Admin dashboard telemetry updates
     const admCpu = document.getElementById('admin-tel-cpu');
     if (admCpu) {
-      admCpu.innerText = `${tel.cpu_percent}%`;
-      document.getElementById('admin-tel-cpu-bar').style.width = `${tel.cpu_percent}%`;
+      admCpu.innerText = displayPercent(tel.cpu_percent);
+      document.getElementById('admin-tel-cpu-bar').style.width = barPercent(tel.cpu_percent);
     }
     const admRam = document.getElementById('admin-tel-ram');
     if (admRam) {
-      admRam.innerText = `${tel.ram_percent}%`;
-      document.getElementById('admin-tel-ram-bar').style.width = `${tel.ram_percent}%`;
+      admRam.innerText = displayPercent(tel.ram_percent);
+      document.getElementById('admin-tel-ram-bar').style.width = barPercent(tel.ram_percent);
     }
     const admDisk = document.getElementById('admin-tel-disk');
     if (admDisk) {
@@ -957,6 +1037,11 @@ function renderWorkstationsTable(tbodyId, badgeId, paginationId, workstations) {
   pageItems.forEach(ws => {
     const tr = document.createElement('tr');
     const isOnline = ws.status === 'ONLINE';
+    const isInactive = ws.status === 'INACTIVE';
+    const statusDescription = isOnline ? 'User signed in and agent reporting'
+      : isInactive ? 'No active portal session for this workstation' : 'User signed in and agent heartbeat overdue';
+    const portalUser = Object.hasOwn(ws, 'signed_in_username')
+      ? (ws.signed_in_username || 'Signed out') : (ws.student_username || 'Unassigned');
     const cpuColor = ws.cpu_load > 85 ? 'var(--accent-rose)' : ws.cpu_load > 60 ? 'var(--accent-amber)' : 'var(--accent-cyan)';
     const ramColor = ws.ram_usage_pct > 85 ? 'var(--accent-rose)' : ws.ram_usage_pct > 60 ? 'var(--accent-amber)' : 'var(--accent-purple)';
 
@@ -964,7 +1049,10 @@ function renderWorkstationsTable(tbodyId, badgeId, paginationId, workstations) {
       <td>
         <strong style="color:var(--accent-cyan); font-family:monospace;">${escapeHtml(ws.hostname)}</strong>
       </td>
-      <td><strong>${escapeHtml(ws.student_username || 'Student')}</strong></td>
+      <td>
+        <strong>${escapeHtml(portalUser)}</strong>
+        ${ws.signed_in_role ? `<div style="font-size:0.72rem; color:var(--text-muted);">${escapeHtml(ws.signed_in_role)}</div>` : ''}
+      </td>
       <td style="font-size:0.75rem;">${escapeHtml(ws.os_platform || 'Windows')}</td>
       <td>
         <div style="font-size:0.8rem; font-weight:700; color:${cpuColor};">${ws.cpu_load.toFixed(1)}%</div>
@@ -979,11 +1067,9 @@ function renderWorkstationsTable(tbodyId, badgeId, paginationId, workstations) {
         <div class="progress-bar-bg" style="height:4px;"><div class="progress-bar-fill" style="width:${Math.min(100, ws.disk_usage_pct)}%; background:var(--accent-amber);"></div></div>
       </td>
       <td>
-        ${isOnline 
-          ? `<span class="badge badge-active">ONLINE</span>` 
-          : `<span class="badge" style="background:#243452; color:#94a3b8;">OFFLINE</span>`}
+        <span class="badge ${isOnline ? 'badge-active' : 'badge-low'}" title="${statusDescription}">${isOnline ? 'ONLINE' : isInactive ? 'INACTIVE' : 'OFFLINE'}</span>
       </td>
-      <td style="font-size:0.75rem; color:var(--text-muted);">${ws.seconds_ago !== undefined ? `${ws.seconds_ago}s ago` : 'Recent'}</td>
+      <td style="font-size:0.75rem; color:var(--text-muted);">${ws.seconds_ago == null ? 'Unavailable' : `${ws.seconds_ago}s ago`}</td>
     `;
     tbody.appendChild(tr);
   });
@@ -1056,10 +1142,7 @@ function renderStudentWorkstationWidget(workstations) {
     return;
   }
 
-  // Find workstation for currently logged-in student, or local machine
-  const myWs = workstations.find(w => currentUser && w.student_username === currentUser.username)
-            || workstations.find(w => w.ip_address === '127.0.0.1' || w.status === 'ONLINE')
-            || workstations[0];
+  const myWs = workstations.find(w => w.status === 'ONLINE' && w.student_username === currentUser?.username);
 
   if (myWs && myWs.status === 'ONLINE') {
     badge.className = 'badge badge-active';
@@ -1228,26 +1311,6 @@ async function triggerBackup() {
   } catch (err) {}
 }
 
-function openPatchModal() {
-  document.getElementById('modal-patch').classList.add('open');
-}
-
-async function handlePatchSubmit(e) {
-  e.preventDefault();
-  const body = {
-    title: document.getElementById('patch-title').value.trim(),
-    details: document.getElementById('patch-details').value.trim()
-  };
-
-  try {
-    const res = await apiCall('/api/monitoring/patch', 'POST', body);
-    showToast(res.message, 'success');
-    closeModal('modal-patch');
-    loadMaintenance();
-    loadAuditLogs();
-  } catch (err) {}
-}
-
 async function loadMaintenance() {
   try {
     const res = await apiCall('/api/monitoring/maintenance');
@@ -1327,7 +1390,6 @@ function renderRbacTable() {
       <td><input type="checkbox" id="perm-triage-${r.role_name}" ${r.can_triage_tickets ? 'checked' : ''}></td>
       <td><input type="checkbox" id="perm-telemetry-${r.role_name}" ${r.can_view_telemetry ? 'checked' : ''}></td>
       <td><input type="checkbox" id="perm-backup-${r.role_name}" ${r.can_manage_backups ? 'checked' : ''}></td>
-      <td><input type="checkbox" id="perm-patch-${r.role_name}" ${r.can_manage_patches ? 'checked' : ''}></td>
       <td><input type="checkbox" id="perm-audit-${r.role_name}" ${r.can_view_audit_logs ? 'checked' : ''}></td>
       <td>
         <button class="btn btn-secondary btn-sm" onclick="saveRbacRole('${r.role_name}')">Save</button>
@@ -1404,7 +1466,6 @@ function renderStudentRbacTable() {
           ${effPerms.can_manage_users ? `<span class="badge" style="background:#4c0519; color:#f43f5e; font-size:0.68rem; padding:0.15rem 0.35rem;">Users</span>` : ''}
           ${effPerms.can_triage_tickets ? `<span class="badge" style="background:#78350f; color:#fbbf24; font-size:0.68rem; padding:0.15rem 0.35rem;">Triage</span>` : ''}
           ${effPerms.can_manage_backups ? `<span class="badge" style="background:#1e1b4b; color:#818cf8; font-size:0.68rem; padding:0.15rem 0.35rem;">Backups</span>` : ''}
-          ${effPerms.can_manage_patches ? `<span class="badge" style="background:#1e1b4b; color:#818cf8; font-size:0.68rem; padding:0.15rem 0.35rem;">Patches</span>` : ''}
           ${effPerms.can_view_audit_logs ? `<span class="badge" style="background:#1e1b4b; color:#818cf8; font-size:0.68rem; padding:0.15rem 0.35rem;">Audit</span>` : ''}
         </div>
       </td>
@@ -1496,7 +1557,6 @@ function openStudentPolicyModal(username) {
   setChk('modal-perm-triage', effPerms.can_triage_tickets);
   setChk('modal-perm-users', effPerms.can_manage_users);
   setChk('modal-perm-backup', effPerms.can_manage_backups);
-  setChk('modal-perm-patch', effPerms.can_manage_patches);
   setChk('modal-perm-audit', effPerms.can_view_audit_logs);
 
   openModal('modal-student-policy');
@@ -1515,7 +1575,6 @@ async function handleSaveStudentPolicy(e) {
     can_triage_tickets: document.getElementById('modal-perm-triage').checked,
     can_view_telemetry: document.getElementById('modal-perm-telemetry').checked,
     can_manage_backups: document.getElementById('modal-perm-backup').checked,
-    can_manage_patches: document.getElementById('modal-perm-patch').checked,
     can_view_audit_logs: document.getElementById('modal-perm-audit').checked
   };
 
@@ -1571,7 +1630,6 @@ async function saveRbacRole(roleName) {
     can_triage_tickets: document.getElementById(`perm-triage-${roleName}`).checked,
     can_view_telemetry: document.getElementById(`perm-telemetry-${roleName}`).checked,
     can_manage_backups: document.getElementById(`perm-backup-${roleName}`).checked,
-    can_manage_patches: document.getElementById(`perm-patch-${roleName}`).checked,
     can_view_audit_logs: document.getElementById(`perm-audit-${roleName}`).checked
   };
 
@@ -1692,51 +1750,11 @@ async function triggerRapidRecovery() {
   try {
     const res = await apiCall('/api/monitoring/restore-backup', 'POST');
     showToast(res.message, 'success');
-    loadUsers();
-    loadMaintenance();
-    loadAuditLogs();
+    clearSession();
   } catch (err) {}
 }
 
-// Outcome 6: Optimized IT Operations (Firewall & Server Config)
-async function loadFirewallRules() {
-  try {
-    const res = await apiCall('/api/operations/firewall');
-    ['#it-firewall-table tbody', '#admin-firewall-table tbody'].forEach(selector => {
-      const tbody = document.querySelector(selector);
-      if (!tbody) return;
-      tbody.innerHTML = '';
-
-      res.firewall_rules.forEach(r => {
-        const tr = document.createElement('tr');
-        const actionBadge = r.action === 'ALLOW' ? 'badge-active' : 'badge-critical';
-        const statusBadge = r.status === 'ACTIVE' ? 'badge-active' : 'badge-suspended';
-        tr.innerHTML = `
-          <td><strong>${escapeHtml(r.rule_name)}</strong><div style="font-size:0.72rem; color:var(--text-muted);">${r.direction}</div></td>
-          <td style="font-family:monospace; font-size:0.75rem;">${r.source_subnet} : ${r.port}</td>
-          <td><span class="badge ${actionBadge}">${r.action}</span></td>
-          <td><span class="badge ${statusBadge}">${r.status}</span></td>
-          <td>
-            <button class="btn btn-secondary btn-sm" onclick="toggleFirewallRule(${r.id})">
-              ${r.status === 'ACTIVE' ? 'Disable' : 'Enable'}
-            </button>
-          </td>
-        `;
-        tbody.appendChild(tr);
-      });
-    });
-  } catch (err) {}
-}
-
-async function toggleFirewallRule(ruleId) {
-  try {
-    const res = await apiCall('/api/operations/firewall/toggle', 'POST', { rule_id: ruleId });
-    showToast(res.message, 'info');
-    loadFirewallRules();
-    loadAuditLogs();
-  } catch (err) {}
-}
-
+// Runtime Security Settings
 async function loadServerConfig() {
   try {
     const res = await apiCall('/api/operations/server-config');
@@ -1784,63 +1802,81 @@ async function saveServerConfig(key, inputId = null) {
 }
 
 async function saveAllServerConfigs() {
-  const isIT = currentUser && currentUser.role === 'IT Staff';
-  const prefix = isIT ? 'it' : 'admin';
-  let inputs = document.querySelectorAll(`input[id^="${prefix}-cfg-"]`);
-  if (!inputs.length) {
-    const itTable = document.querySelector('#it-dashboard:not([style*="display: none"]) #it-config-table');
-    const adminTable = document.querySelector('#admin-dashboard:not([style*="display: none"]) #admin-config-table');
-    const targetTable = itTable || adminTable || document;
-    inputs = targetTable.querySelectorAll('input[id*="-cfg-"]');
-  }
-
-  if (!inputs.length) {
+  const inputs = document.querySelectorAll('#admin-config-table input[id^="admin-cfg-"]');
+  const configs = Array.from(inputs, input => ({
+    key: input.id.slice('admin-cfg-'.length),
+    value: input.value.trim()
+  }));
+  if (!configs.length) {
     showToast('No configuration parameters found to save.', 'warning');
     return;
   }
 
-  const configs = [];
-  inputs.forEach(input => {
-    const key = input.id.replace(/^(it|admin)-cfg-/, '');
-    const value = input.value.trim();
-    if (key) configs.push({ key, value });
-  });
-
-  if (configs.length === 0) {
-    showToast('No configuration parameters to save.', 'warning');
-    return;
-  }
-
   try {
-    // Attempt batch update
-    const res = await apiCall('/api/operations/server-config/update', 'POST', { configs }, false);
-    showToast(res.message || `Successfully saved ${configs.length} server configuration parameter(s)!`, 'success');
-    loadAuditLogs();
-  } catch (batchErr) {
-    // Fallback: row-by-row update if running server has not yet applied batch updates
-    let savedCount = 0;
-    let lastError = batchErr.message;
-    for (const c of configs) {
-      try {
-        await apiCall('/api/operations/server-config/update', 'POST', { key: c.key, value: c.value }, false);
-        savedCount++;
-      } catch (indErr) {
-        lastError = indErr.message;
-      }
-    }
-
-    if (savedCount > 0) {
-      showToast(`Successfully saved ${savedCount} server configuration parameter(s)!`, 'success');
-      loadAuditLogs();
-    } else {
-      showToast(`Failed to save configurations: ${lastError}. Please restart the server via start_system.bat.`, 'error');
-    }
-  }
+    const res = await apiCall('/api/operations/server-config/update', 'POST', { configs });
+    showToast(res.message, 'success');
+    loadServerConfig();
+  } catch (err) {}
 }
 
 // -------------------------------------------------------------
 // Admin Forbidden Websites Management (Add, Suspend, Delete)
 // -------------------------------------------------------------
+let websiteRuleWrites = 0;
+let websiteRuleSyncing = false;
+
+function updateWebsiteRuleSyncButton() {
+  const button = document.getElementById('save-website-rules');
+  if (button) button.disabled = websiteRuleWrites > 0 || websiteRuleSyncing;
+}
+
+async function saveForbiddenUrlChange(action, body) {
+  websiteRuleWrites++;
+  updateWebsiteRuleSyncButton();
+  try {
+    return await apiCall(`/api/network/forbidden-urls/${action}`, 'POST', body);
+  } finally {
+    websiteRuleWrites--;
+    updateWebsiteRuleSyncButton();
+  }
+}
+
+async function saveAndSyncWebsiteRules() {
+  if (websiteRuleWrites || websiteRuleSyncing) return;
+  if (!['http://127.0.0.1:8000', 'http://localhost:8000'].includes(location.origin)) {
+    showToast('Rules are saved. Open the local SYSAD portal in the browser with the extension to sync now.', 'warning');
+    return;
+  }
+
+  websiteRuleSyncing = true;
+  updateWebsiteRuleSyncButton();
+  try {
+    const result = await new Promise((resolve, reject) => {
+      const requestId = crypto.randomUUID();
+      function receiveSyncResult(event) {
+        if (event.source !== window || event.origin !== location.origin ||
+            event.data?.type !== 'sysad:website-rules-synced' || event.data.requestId !== requestId) return;
+        clearTimeout(timeout);
+        window.removeEventListener('message', receiveSyncResult);
+        resolve(event.data.status);
+      }
+      const timeout = setTimeout(() => {
+        window.removeEventListener('message', receiveSyncResult);
+        reject(new Error('No reply from the extension. Reload SYSAD Web Filter and refresh the portal.'));
+      }, 12000);
+      window.addEventListener('message', receiveSyncResult);
+      window.postMessage({ type: 'sysad:sync-website-rules', requestId }, location.origin);
+    });
+    if (!result?.connected) throw new Error(result?.error || 'The extension could not sync.');
+    showToast('Rules applied. Reload the website to test the change.', 'success');
+  } catch (error) {
+    showToast(`Rules are saved. ${error.message}`, 'warning');
+  } finally {
+    websiteRuleSyncing = false;
+    updateWebsiteRuleSyncButton();
+  }
+}
+
 async function loadForbiddenUrls() {
   try {
     const res = await apiCall('/api/network/forbidden-urls');
@@ -1869,29 +1905,40 @@ async function loadForbiddenUrls() {
         <td><span class="badge ${statusBadge}">${statusText}</span></td>
         <td style="font-size:0.75rem; color:var(--text-muted);">${escapeHtml(r.added_by)} (${formatDateTime(r.created_at)})</td>
         <td>
-          <div style="display:flex; gap:0.35rem;">
+          <div style="display:flex; flex-wrap:wrap; gap:0.35rem;">
+            <button type="button" class="btn btn-secondary btn-sm" data-edit-rule>Edit</button>
             <button class="btn ${toggleBtnClass} btn-sm" onclick="toggleForbiddenUrlStatus(${r.id}, '${toggleAction}')">
               ${toggleBtnText}
             </button>
-            <button class="btn btn-danger btn-sm" onclick="deleteForbiddenUrl(${r.id}, '${escapeHtml(r.domain_pattern)}')">
+            <button class="btn btn-danger btn-sm" data-delete-rule>
               Delete
             </button>
           </div>
         </td>
       `;
+      tr.querySelector('[data-edit-rule]').addEventListener('click', () => openForbiddenUrlModal(r));
+      tr.querySelector('[data-delete-rule]').addEventListener('click', () => deleteForbiddenUrl(r.id, r.domain_pattern));
       tbody.appendChild(tr);
     });
   } catch (err) {}
 }
 
-function openAddForbiddenUrlModal() {
-  document.getElementById('forbid-domain').value = '';
-  document.getElementById('forbid-reason').value = '';
+function openForbiddenUrlModal(rule = null) {
+  document.getElementById('forbid-id').value = rule?.id ?? '';
+  document.getElementById('forbid-domain').value = rule?.domain_pattern ?? '';
+  document.getElementById('forbid-category').value = rule?.category ?? 'Online Gaming';
+  document.getElementById('forbid-reason').value = rule?.reason ?? '';
+  document.getElementById('forbid-title').textContent = rule ? 'Edit Prohibited Website Rule' : 'Add Prohibited Website Rule';
+  document.getElementById('forbid-submit').textContent = rule ? 'Save Changes' : 'Add Rule';
   document.getElementById('modal-add-forbidden-url').classList.add('open');
+  document.getElementById('forbid-domain').focus();
 }
 
-async function handleAddForbiddenUrlSubmit(e) {
+async function handleForbiddenUrlSubmit(e) {
   e.preventDefault();
+  const submit = document.getElementById('forbid-submit');
+  if (submit.disabled) return;
+  const id = Number(document.getElementById('forbid-id').value);
   const domain = document.getElementById('forbid-domain').value.trim();
   const category = document.getElementById('forbid-category').value;
   const reason = document.getElementById('forbid-reason').value.trim();
@@ -1901,26 +1948,32 @@ async function handleAddForbiddenUrlSubmit(e) {
     return;
   }
 
+  submit.disabled = true;
   try {
-    const res = await apiCall('/api/network/forbidden-urls/create', 'POST', {
+    const res = await saveForbiddenUrlChange(id ? 'update' : 'create', {
+      ...(id ? { id } : {}),
       domain_pattern: domain,
       category,
       reason
     });
-    showToast(res.message, 'success');
+    showToast(res.message, res.snapshot_updated === false ? 'warning' : 'success');
     closeModal('modal-add-forbidden-url');
     loadForbiddenUrls();
     loadAuditLogs();
-  } catch (err) {}
+  } catch (err) {
+    // apiCall displays the server error and the form stays open.
+  } finally {
+    submit.disabled = false;
+  }
 }
 
 async function toggleForbiddenUrlStatus(id, newStatus) {
   try {
-    const res = await apiCall('/api/network/forbidden-urls/toggle-status', 'POST', {
+    const res = await saveForbiddenUrlChange('toggle-status', {
       id,
       status: newStatus
     });
-    showToast(res.message, 'success');
+    showToast(res.message, res.snapshot_updated === false ? 'warning' : 'success');
     loadForbiddenUrls();
     loadAuditLogs();
   } catch (err) {}
@@ -1929,8 +1982,8 @@ async function toggleForbiddenUrlStatus(id, newStatus) {
 async function deleteForbiddenUrl(id, domain) {
   if (!confirm(`Are you sure you want to remove '${domain}' from the prohibited web filter?`)) return;
   try {
-    const res = await apiCall('/api/network/forbidden-urls/delete', 'POST', { id });
-    showToast(res.message, 'success');
+    const res = await saveForbiddenUrlChange('delete', { id });
+    showToast(res.message, res.snapshot_updated === false ? 'warning' : 'success');
     loadForbiddenUrls();
     loadAuditLogs();
   } catch (err) {}
@@ -1939,10 +1992,13 @@ async function deleteForbiddenUrl(id, domain) {
 // Campus Web Filter & Security Inspector
 function openInExternalBrowser(customUrl) {
   const input = document.getElementById('web-filter-input');
-  let url = customUrl || (input ? input.value.trim() : '');
-  if (!url) url = 'https://torrent-tracker.org';
-  const target = `http://127.0.0.1:8000/gateway?url=${encodeURIComponent(url)}`;
-  window.open(target, '_blank');
+  const url = customUrl || input?.value.trim();
+  if (!url) {
+    showToast('Enter a website or domain to open the gateway page.', 'warning');
+    return;
+  }
+  const target = `/gateway?url=${encodeURIComponent(url)}`;
+  window.open(target, '_blank', 'noopener');
 }
 
 async function testWebFilterAccess() {
@@ -1965,7 +2021,7 @@ async function testWebFilterAccess() {
         <div style="background: rgba(244, 63, 94, 0.12); border: 1px solid var(--accent-rose); border-radius: var(--radius-sm); padding: 1rem;">
           <div style="display:flex; justify-content:space-between; align-items:center;">
             <strong style="color:var(--accent-rose); font-size:0.95rem;">403 Forbidden: Access Blocked by Campus Network Gateway</strong>
-            <span class="badge badge-critical">PACKET DROPPED</span>
+            <span class="badge badge-critical">REQUEST BLOCKED</span>
           </div>
           <div style="font-size:0.85rem; margin-top:0.4rem; color:var(--text-main);">${escapeHtml(res.message)}</div>
           <div style="font-size:0.75rem; color:var(--text-muted); margin-top:0.5rem; display:flex; gap:1.25rem; flex-wrap:wrap;">
@@ -2021,6 +2077,7 @@ function openModal(id) {
 function closeModal(id) {
   const el = document.getElementById(id);
   if (el) el.classList.remove('open');
+  if (id === 'modal-password-reset') document.getElementById('issued-reset-code').value = '';
 }
 
 function getPriorityBadge(priority) {
@@ -2104,7 +2161,7 @@ async function loadActiveSessions() {
         : `<span class="badge" style="background:#243452; color:#94a3b8; font-size:0.7rem;">Expired</span>`;
       
       const roleBadge = s.role === 'Administrator' ? 'badge-critical' : (s.role === 'IT Staff' ? 'badge-high' : 'badge-low');
-      const isCurrent = (s.token === authToken);
+      const isCurrent = s.is_current;
 
       tr.innerHTML = `
         <td>
@@ -2113,17 +2170,24 @@ async function loadActiveSessions() {
         </td>
         <td><span class="badge ${roleBadge}">${escapeHtml(s.role)}</span></td>
         <td>
-          <code style="font-family:monospace; font-size:0.72rem; color:var(--accent-cyan);">${escapeHtml(s.token_masked || s.token)}</code>
+          <code style="font-family:monospace; font-size:0.72rem; color:var(--accent-cyan);">${escapeHtml(s.token_masked)}</code>
         </td>
         <td style="font-size:0.78rem; color:var(--text-muted);">${formatDateTime(s.created_at)}</td>
         <td>${statusBadge}</td>
         <td>
           ${isCurrent 
             ? '<span style="font-size:0.75rem; color:var(--text-muted);">Current Session</span>' 
-            : `<button class="btn btn-danger btn-sm" onclick="revokeActiveSession('${escapeHtml(s.token)}', '${escapeHtml(s.username)}')">Revoke</button>`
+            : ''
           }
         </td>
       `;
+      if (!isCurrent && s.is_active) {
+        const button = document.createElement('button');
+        button.className = 'btn btn-danger btn-sm';
+        button.textContent = 'Revoke';
+        button.addEventListener('click', () => revokeActiveSession(s.session_reference, s.username));
+        tr.lastElementChild.append(button);
+      }
       tbody.appendChild(tr);
     });
   } catch (err) {
@@ -2133,12 +2197,12 @@ async function loadActiveSessions() {
   }
 }
 
-async function revokeActiveSession(token, username) {
+async function revokeActiveSession(session_reference, username) {
   if (!confirm(`Are you sure you want to revoke the session token for '${username}'? They will be logged out immediately.`)) {
     return;
   }
   try {
-    const res = await apiCall('/api/auth/revoke-session', 'POST', { token });
+    const res = await apiCall('/api/auth/revoke-session', 'POST', { session_reference });
     showToast(res.message || `Session for ${username} revoked.`, 'success');
     loadActiveSessions();
     if (typeof loadAdminTelemetry === 'function') loadAdminTelemetry();

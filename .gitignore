@@ -1,0 +1,10 @@
+.sysad-demo/
+.sysad-deps/
+.sysad-proxy-profile/
+__pycache__/
+/data/*.db*
+/data/backups/
+/browser_extension/rules_snapshot.json
+/browser_extension.pem
+/browser_extension.crx
+/output/

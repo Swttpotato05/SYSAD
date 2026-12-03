@@ -19,13 +19,13 @@ SERVER_HOST = os.environ.get("SYSAD_SERVER_HOST", "127.0.0.1")
 SERVER_PORT = int(os.environ.get("SYSAD_SERVER_PORT", "8000"))
 REPORT_URL = f"http://{SERVER_HOST}:{SERVER_PORT}/api/telemetry/report"
 INTERVAL_SECONDS = 5
-STUDENT_USERNAME = os.environ.get("STUDENT_USER") or os.environ.get("USERNAME") or "alex.student"
+STUDENT_USERNAME = os.environ.get("STUDENT_USER", "")
 
 try:
     import psutil
-    HAS_PSUTIL = True
 except ImportError:
-    HAS_PSUTIL = False
+    psutil = None
+
 
 def get_mac_address():
     mac = ':'.join(['{:02x}'.format((uuid.getnode() >> ele) & 0xff) for ele in range(0, 8*6, 8)][::-1])
@@ -36,26 +36,16 @@ def collect_metrics():
     mac = get_mac_address()
     os_info = f"{platform.system()} {platform.release()} ({platform.machine()})"
 
-    if HAS_PSUTIL:
-        cpu_load = psutil.cpu_percent(interval=0.5)
-        mem = psutil.virtual_memory()
-        ram_total = round(mem.total / (1024 * 1024), 1)
-        ram_used = round(mem.used / (1024 * 1024), 1)
-        ram_pct = round(mem.percent, 1)
+    cpu_load = psutil.cpu_percent(interval=0.5)
+    mem = psutil.virtual_memory()
+    ram_total = round(mem.total / (1024 * 1024), 1)
+    ram_used = round(mem.used / (1024 * 1024), 1)
+    ram_pct = round(mem.percent, 1)
 
-        disk = psutil.disk_usage('/')
-        disk_total = round(disk.total / (1024 * 1024 * 1024), 1)
-        disk_used = round(disk.used / (1024 * 1024 * 1024), 1)
-        disk_pct = round(disk.percent, 1)
-    else:
-        # Fallback without psutil
-        cpu_load = 18.4
-        ram_total = 16384.0
-        ram_used = 7890.0
-        ram_pct = 48.2
-        disk_total = 256.0
-        disk_used = 110.0
-        disk_pct = 43.0
+    disk = psutil.disk_usage('/')
+    disk_total = round(disk.total / (1024 * 1024 * 1024), 1)
+    disk_used = round(disk.used / (1024 * 1024 * 1024), 1)
+    disk_pct = round(disk.percent, 1)
 
     return {
         "hostname": hostname,
@@ -77,15 +67,26 @@ def transmit(payload):
     req = urllib.request.Request(
         REPORT_URL,
         data=data,
-        headers={"Content-Type": "application/json"}
+        headers={"Content-Type": "application/json", "X-SYSAD-Agent-Key": os.environ.get("SYSAD_AGENT_KEY", "")}
     )
     try:
         with urllib.request.urlopen(req, timeout=3) as resp:
-            print(f"[{datetime.now().strftime('%H:%M:%S')}] Heartbeat sent to {REPORT_URL} - Status: {resp.status}")
+            report = json.load(resp)
+            user = report.get("signed_in_user")
+            if "signed_in_user" not in report:
+                account_status = "Unavailable"
+            elif user is None:
+                account_status = "Signed out"
+            else:
+                account_status = f"{user['username']} ({user['role']})"
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] Heartbeat sent to {REPORT_URL} - Status: {resp.status} | "
+                  f"Portal user: {account_status}", flush=True)
     except Exception as e:
         print(f"[{datetime.now().strftime('%H:%M:%S')}] Heartbeat notice: {e}")
 
 def main():
+    if psutil is None:
+        raise SystemExit("Install psutil to run the Python telemetry agent, or use the Node.js agent.")
     print("====================================================")
     print("  SYSAD PYTHON TELEMETRY AGENT (STUDENT PC DAEMON)  ")
     print("====================================================")

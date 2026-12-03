@@ -16,7 +16,7 @@ const SERVER_HOST = process.env.SYSAD_SERVER_HOST || '127.0.0.1';
 const SERVER_PORT = process.env.SYSAD_SERVER_PORT || 8000;
 const REPORT_PATH = '/api/telemetry/report';
 const INTERVAL_MS = 5000;
-const STUDENT_USERNAME = process.env.STUDENT_USER || process.env.USERNAME || 'alex.student';
+const STUDENT_USERNAME = process.env.STUDENT_USER || '';
 
 // Try loading systeminformation package as specified in requirements
 let si = null;
@@ -173,6 +173,7 @@ function transmitMetrics(payload) {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
+      ...(process.env.SYSAD_AGENT_KEY && { 'X-SYSAD-Agent-Key': process.env.SYSAD_AGENT_KEY }),
       'Content-Length': Buffer.byteLength(dataString)
     },
     timeout: 3000
@@ -183,7 +184,18 @@ function transmitMetrics(payload) {
     res.on('data', (chunk) => { responseBody += chunk; });
     res.on('end', () => {
       if (res.statusCode >= 200 && res.statusCode < 300) {
-        console.log(`[TRANSMIT OK] Server accepted heartbeat (${res.statusCode}) - Next report in ${INTERVAL_MS / 1000}s`);
+        let accountStatus = "Unavailable";
+        try {
+          const { signed_in_user: user } = JSON.parse(responseBody);
+          if (user === null) {
+            accountStatus = "Signed out";
+          } else if (user?.username && user?.role) {
+            accountStatus = `${user.username} (${user.role})`;
+          }
+        } catch {
+          // The server may return an unexpected response during a restart.
+        }
+        console.log(`[TRANSMIT OK] Server accepted heartbeat (${res.statusCode}) - Next report in ${INTERVAL_MS / 1000}s | Portal user: ${accountStatus}`);
       } else {
         console.warn(`[TRANSMIT WARN] Server returned status ${res.statusCode}: ${responseBody}`);
       }
@@ -215,7 +227,6 @@ async function runCycle() {
     console.log(`[VERIFICATION] Telemetry Harvested at ${new Date().toLocaleTimeString()}`);
     console.log(`  * Machine Hostname : ${payload.hostname}`);
     console.log(`  * MAC Address      : ${payload.mac_address}`);
-    console.log(`  * Student Account  : ${payload.student_username}`);
     console.log(`  * OS Platform      : ${payload.os_platform}`);
     console.log(`  * CPU Load         : ${payload.cpu_load}%`);
     console.log(`  * RAM Consumption  : ${payload.ram_used_mb} MB / ${payload.ram_total_mb} MB (${payload.ram_usage_pct}%)`);

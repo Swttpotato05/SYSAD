@@ -12,8 +12,14 @@ of the Centralized User Lifecycle & Access Control Portal:
 import os
 import shutil
 import sqlite3
+import tempfile
 import uuid
 from datetime import datetime, timedelta
+
+if __name__ == "__main__":
+    test_data = tempfile.TemporaryDirectory(prefix="sysad-unit-")
+    os.environ["SYSAD_DATA_DIR"] = test_data.name
+
 from database import (
     USER_ROLES_DB_PATH,
     AUDIT_TICKET_DB_PATH,
@@ -373,4 +379,5 @@ def test_expected_outcomes():
     print("=" * 70)
 
 if __name__ == "__main__":
-    test_expected_outcomes()
+    with test_data:
+        test_expected_outcomes()

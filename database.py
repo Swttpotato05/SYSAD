@@ -16,23 +16,66 @@ import sqlite3
 import os
 import hashlib
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(BASE_DIR, "data")
+DATA_DIR = os.environ.get("SYSAD_DATA_DIR") or os.path.join(BASE_DIR, "data")
 USER_ROLES_DB_PATH = os.path.join(DATA_DIR, "user_roles.db")
 AUDIT_TICKET_DB_PATH = os.path.join(DATA_DIR, "audit_ticket_logs.db")
 BACKUP_DIR = os.path.join(DATA_DIR, "backups")
+SUPPORTED_ROLES = ("Student", "IT Staff", "Administrator")
 
+@contextmanager
 def get_db_connection(db_path):
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 def hash_password(password: str) -> str:
     """Hash password with sha256 and salt."""
     salt = "SYSAD_SECURITY_SALT_2026"
     return hashlib.sha256((salt + password).encode('utf-8')).hexdigest()
+
+
+def remove_retired_faculty_role(conn):
+    """Preserve identity and ticket ownership when migrating old databases."""
+    conn.execute("""
+        DELETE FROM sessions
+        WHERE role = 'Faculty' COLLATE NOCASE
+           OR user_id IN (SELECT id FROM users WHERE role = 'Faculty' COLLATE NOCASE)
+    """)
+    conn.execute("""
+        UPDATE users
+        SET role = 'Student', status = 'Suspended'
+        WHERE role = 'Faculty' COLLATE NOCASE
+    """)
+    conn.execute("DELETE FROM roles WHERE role_name = 'Faculty' COLLATE NOCASE")
+
+
+def ensure_password_reset_table(conn):
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS password_reset_codes (
+            user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            code_hash TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            failed_attempts INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(password_reset_codes)")}
+    if "failed_attempts" not in columns:
+        conn.execute("ALTER TABLE password_reset_codes ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0")
+        conn.execute("DELETE FROM password_reset_codes")
+
+
+def ensure_session_location(conn):
+    if "client_is_local" not in {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}:
+        conn.execute("ALTER TABLE sessions ADD COLUMN client_is_local INTEGER")
+
 
 def init_databases():
     """Initializes both SQLite databases according to the DFD schema."""
@@ -119,9 +162,11 @@ def init_databases():
                 role TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL,
+                client_is_local INTEGER,
                 FOREIGN KEY (user_id) REFERENCES users (id)
             )
         """)
+        ensure_session_location(conn)
 
         # Column migrations for existing tables
         cursor.execute("PRAGMA table_info(roles)")
@@ -204,6 +249,8 @@ def init_databases():
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, sample_users)
 
+        ensure_password_reset_table(conn)
+        remove_retired_faculty_role(conn)
         conn.commit()
 
     # -------------------------------------------------------------
@@ -369,9 +416,7 @@ def init_databases():
         if cursor.fetchone()[0] == 0:
             now = datetime.now()
             sample_tasks = [
-                ('PATCH', 'SYSAD-KB-2026-08: OpenSSH Vulnerability Mitigation', 'Completed', 'Upgraded OpenSSH server packages and closed obsolete cipher suites.', 'elena.admin', (now - timedelta(days=1)).isoformat(), (now - timedelta(days=1)).isoformat()),
-                ('BACKUP', 'Automated Weekly Full DB Snapshot', 'Completed', 'Snapshot archive db_snapshot_20261101.bak verified integrity.', 'SYSTEM', (now - timedelta(days=4)).isoformat(), (now - timedelta(days=4)).isoformat()),
-                ('PATCH', 'Campus Firewall SSL Certificate Renewal 2026', 'Scheduled', 'Deploy renewed Wildcard TLS/SSL certificate across gateway proxies.', 'elena.admin', (now + timedelta(days=2)).isoformat(), None)
+                ('BACKUP', 'Automated Weekly Full DB Snapshot', 'Completed', 'Snapshot archive db_snapshot_20261101.bak verified integrity.', 'SYSTEM', (now - timedelta(days=4)).isoformat(), (now - timedelta(days=4)).isoformat())
             ]
             cursor.executemany("""
                 INSERT INTO maintenance_tasks (task_type, title, status, details, created_by, scheduled_at, executed_at)

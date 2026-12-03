@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Centralized Portal - SYSAD System</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=20261109b">
+  <link rel="stylesheet" href="/static/css/style.css?v=20261204b">
 </head>
 <body>
 
@@ -59,8 +59,41 @@
             </button>
           </form>
 
+          <div style="text-align:center; margin-top:0.75rem;">
+            <a href="#forgot-password" onclick="event.preventDefault(); toggleLoginRegister('forgot')" style="color:var(--accent-cyan);">Forgot password?</a>
+          </div>
           <div style="text-align:center; margin-top:1.25rem; padding-top:1rem; border-top:1px solid var(--border-color); font-size:0.85rem; color:var(--text-muted);">
             New student? <a href="javascript:void(0)" onclick="toggleLoginRegister('register')" style="color:var(--accent-cyan); font-weight:600; text-decoration:none;">Register Student Account</a>
+          </div>
+        </div>
+
+        <div class="login-form-card" id="card-forgot-view" style="display:none;">
+          <h2 style="margin-bottom:0.75rem;">Reset your password</h2>
+          <p style="color:var(--text-muted); margin-bottom:1rem;">
+            Ask IT Support for a six-digit recovery code, then enter it with your username.
+          </p>
+          <form id="forgot-password-form" onsubmit="handleForgotPassword(event)">
+            <div class="form-group">
+              <label for="recovery-username">Username</label>
+              <input id="recovery-username" type="text" autocomplete="username" required>
+            </div>
+            <div class="form-group">
+              <label for="recovery-code">Recovery code</label>
+              <input id="recovery-code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6"
+                     autocomplete="one-time-code" title="Enter the six-digit recovery code" required>
+            </div>
+            <div class="form-group">
+              <label for="recovery-password">New password</label>
+              <input id="recovery-password" type="password" autocomplete="new-password" minlength="6" maxlength="128" required>
+            </div>
+            <div class="form-group">
+              <label for="recovery-confirm">Confirm new password</label>
+              <input id="recovery-confirm" type="password" autocomplete="new-password" minlength="6" maxlength="128" required>
+            </div>
+            <button type="submit" class="btn btn-primary" style="width:100%;">Reset Password</button>
+          </form>
+          <div style="text-align:center; margin-top:1rem;">
+            <a href="#sign-in" onclick="event.preventDefault(); toggleLoginRegister('login')" style="color:var(--accent-cyan);">Back to sign in</a>
           </div>
         </div>
 
@@ -132,6 +165,23 @@
     <!-- ====================================================== -->
     <!-- 2. STUDENT DASHBOARD                                   -->
     <!-- ====================================================== -->
+    <section id="view-password-rotation" style="display:none;">
+      <div class="card" style="max-width:32rem; margin:1.5rem auto;">
+        <div class="card-header"><div class="card-title">Update your password</div></div>
+        <p>Your account requires a new password before you can continue.</p>
+        <form onsubmit="handlePasswordUpdate(event, 'rotation')">
+          <div class="form-group">
+            <label for="rotation-pw-old">Current password</label>
+            <input id="rotation-pw-old" type="password" autocomplete="current-password" required>
+          </div>
+          <div class="form-group">
+            <label for="rotation-pw-new">New password (at least 6 characters)</label>
+            <input id="rotation-pw-new" type="password" autocomplete="new-password" minlength="6" required>
+          </div>
+          <button type="submit" class="btn btn-primary">Update Password</button>
+        </form>
+      </div>
+    </section>
     <div id="dashboard-student" style="display:none;">
       
       <!-- Student Hero Banner -->
@@ -147,15 +197,11 @@
       </div>
 
       <!-- Quick Metrics Grid (Three Container Cards) -->
-      <div class="grid-3" style="margin-bottom:1.25rem;">
+      <div class="grid-2" style="margin-bottom:1.25rem;">
         <div class="stat-box">
           <span style="font-size:0.75rem; color:var(--text-muted); text-transform:uppercase;">My Submitted Tickets</span>
           <div class="stat-box-num" id="student-ticket-count" style="color:var(--accent-cyan);">0</div>
           <span style="font-size:0.72rem; color:var(--text-muted);">Troubleshooting Ledger</span>
-        </div>
-        <div class="stat-box">
-          <span style="font-size:0.75rem; color:var(--text-muted); text-transform:uppercase;">Campus Wi-Fi & LMS Status</span>
-          <div class="stat-box-num" style="color:var(--accent-green);">100% ONLINE</div>
         </div>
         <div class="stat-box">
           <span style="font-size:0.75rem; color:var(--text-muted); text-transform:uppercase;">Account Lifecycle Status</span>
@@ -250,6 +296,19 @@
         </div>
 
       </div>
+
+      <section class="card" style="margin-bottom:1.5rem;">
+        <div class="card-header"><div class="card-title">Campus Web Filter Test</div></div>
+        <div class="form-group">
+          <label for="web-filter-input">Website or domain</label>
+          <input id="web-filter-input" type="text" placeholder="roblox.com" spellcheck="false">
+        </div>
+        <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
+          <button type="button" class="btn btn-primary btn-sm" onclick="testWebFilterAccess()">Test in Portal</button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="openInExternalBrowser()">Open Gateway Page</button>
+        </div>
+        <div id="web-filter-result" style="display:none; margin-top:0.75rem;" aria-live="polite"></div>
+      </section>
 
       <!-- Student Workstation Telemetry Agent Status -->
       <div class="card" style="margin-bottom: 1.5rem; border-left: 4px solid var(--accent-purple);">
@@ -559,7 +618,7 @@
               <thead>
                 <tr>
                   <th>Machine Hostname</th>
-                  <th>Student User</th>
+                  <th>Portal User</th>
                   <th>OS Platform</th>
                   <th>CPU Load</th>
                   <th>RAM Consumption</th>
@@ -595,7 +654,6 @@
         </div>
         <div style="display:flex; gap:0.5rem;">
           <button class="btn btn-primary btn-sm" onclick="triggerBackup()">Run Snapshot Backup</button>
-          <button class="btn btn-secondary btn-sm" onclick="openPatchModal()">Deploy Patch</button>
         </div>
       </div>
 
@@ -612,6 +670,9 @@
         </button>
         <button class="tab-btn" id="admin-tab-ledger" onclick="switchAdminView('ledger')">
           Troubleshooting & Permission Audit
+        </button>
+        <button class="tab-btn" id="admin-tab-operations" onclick="switchAdminView('operations')">
+          Operations & Web Policy
         </button>
         <button class="tab-btn" id="admin-tab-audit" onclick="switchAdminView('audit')">
           Audit & Ticket Logs DB
@@ -641,7 +702,6 @@
                   <th>Triage Tickets</th>
                   <th>View Telemetry</th>
                   <th>Manage Backups</th>
-                  <th>Manage Patches</th>
                   <th>View Audit Logs</th>
                   <th>Action</th>
                 </tr>
@@ -712,7 +772,7 @@
           </div>
         </div>
 
-        <div class="grid-2">
+        <div class="grid-2 admin-reliability-grid">
           <!-- Alerts Feed -->
           <div class="card">
             <div class="card-header">
@@ -724,19 +784,18 @@
             <div id="admin-alerts-container"></div>
           </div>
 
-          <!-- Patch Deployments & Backup Schedules -->
-          <div class="card">
+          <!-- Backup Snapshots & Rapid Recovery -->
+          <div class="card admin-backup-card">
             <div class="card-header">
-              <div class="card-title" style="flex:1 1 auto; min-width:280px;">
+              <div class="card-title" style="flex:1 1 280px;">
                 <span>High Reliability: Backup Snapshots & Rapid Recovery</span>
               </div>
               <div style="display:flex; flex-wrap:wrap; gap:0.65rem; align-items:center;">
                 <button class="btn btn-primary btn-sm" onclick="triggerBackup()" style="white-space:nowrap;">Backup Snapshot</button>
                 <button class="btn btn-warning btn-sm" onclick="triggerRapidRecovery()" style="white-space:nowrap;">Rapid Recovery</button>
-                <button class="btn btn-secondary btn-sm" onclick="openPatchModal()" style="white-space:nowrap;">Deploy Patch</button>
               </div>
             </div>
-            <div class="table-responsive">
+            <div class="table-responsive admin-backup-history" role="region" aria-label="Backup history" tabindex="0">
               <table id="admin-maintenance-table">
                 <thead>
                   <tr>
@@ -772,7 +831,7 @@
               <thead>
                 <tr>
                   <th>Machine Hostname</th>
-                  <th>Student User</th>
+                  <th>Portal User</th>
                   <th>OS Platform</th>
                   <th>CPU Load</th>
                   <th>RAM Consumption</th>
@@ -922,12 +981,42 @@
         </div>
       </div>
 
-      <!-- Admin View 5: Audit & Ticket Logs DB -->
+      <div id="admin-view-operations" style="display:none;">
+        <section class="card" style="margin-bottom:1.5rem;">
+          <div class="card-header">
+            <div class="card-title">Prohibited Website Rules</div>
+            <div style="display:flex; flex-wrap:wrap; gap:0.5rem;">
+              <button type="button" class="btn btn-secondary btn-sm" onclick="openForbiddenUrlModal()">Add Rule</button>
+              <button type="button" id="save-website-rules" class="btn btn-primary btn-sm" onclick="saveAndSyncWebsiteRules()">Save &amp; Sync</button>
+            </div>
+          </div>
+          <div class="table-responsive">
+            <table>
+              <thead><tr><th>Domain or Keyword</th><th>Category</th><th>Reason</th><th>Status</th><th>Added By</th><th>Actions</th></tr></thead>
+              <tbody id="admin-forbidden-urls-body"></tbody>
+            </table>
+          </div>
+        </section>
+        <section class="card">
+          <div class="card-header">
+            <div class="card-title">Runtime Security Settings</div>
+            <button class="btn btn-primary btn-sm" onclick="saveAllServerConfigs()">Save All</button>
+          </div>
+          <div class="table-responsive">
+            <table id="admin-config-table">
+              <thead><tr><th>Setting</th><th>Value</th><th>Category</th><th>Description</th><th>Action</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+
+      <!-- Admin View: Audit & Ticket Logs DB -->
       <div id="admin-view-audit" style="display:none;">
         <div class="card">
           <div class="card-header">
             <div class="card-title">
-              <span>Audit & Ticket Logs DB - Immutable Forensic Log</span>
+              <span>Audit & Ticket Logs</span>
             </div>
             <button class="btn btn-secondary btn-sm" onclick="loadAuditLogs()">Refresh Trail</button>
           </div>
@@ -958,6 +1047,52 @@
   <!-- ======================================================== -->
   <!-- MODALS                                                   -->
   <!-- ======================================================== -->
+
+  <div id="modal-add-forbidden-url" class="modal-overlay">
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="forbid-title">
+      <div class="card-header">
+        <div class="card-title" id="forbid-title">Add Prohibited Website Rule</div>
+        <button class="btn btn-secondary btn-sm" onclick="closeModal('modal-add-forbidden-url')" aria-label="Close">✕</button>
+      </div>
+      <form onsubmit="handleForbiddenUrlSubmit(event)">
+        <input id="forbid-id" type="hidden">
+        <div class="form-group">
+          <label for="forbid-domain">Domain or Keyword</label>
+          <input id="forbid-domain" type="text" placeholder="games.example" required>
+        </div>
+        <div class="form-group">
+          <label for="forbid-category">Category</label>
+          <input id="forbid-category" type="text" list="forbid-category-options" required>
+          <datalist id="forbid-category-options">
+            <option value="Online Gaming"></option>
+            <option value="Social Media / Distraction"></option>
+            <option value="Security Risk"></option>
+            <option value="Other"></option>
+          </datalist>
+        </div>
+        <div class="form-group">
+          <label for="forbid-reason">Reason</label>
+          <input id="forbid-reason" type="text">
+        </div>
+        <button class="btn btn-primary" id="forbid-submit" type="submit">Add Rule</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="modal-password-reset" class="modal-overlay">
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="issued-reset-title">
+      <div class="card-header">
+        <div class="card-title" id="issued-reset-title">One-time recovery code</div>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="closeModal('modal-password-reset')" aria-label="Close">✕</button>
+      </div>
+      <p id="issued-reset-details" style="margin-bottom:1rem;"></p>
+      <div class="form-group">
+        <label for="issued-reset-code">Recovery code</label>
+        <input id="issued-reset-code" type="text" readonly autocomplete="off">
+      </div>
+      <button type="button" class="btn btn-primary" onclick="copyRecoveryCode()">Copy Code</button>
+    </div>
+  </div>
 
   <!-- Modal: Provision New Account -->
   <div id="modal-provision" class="modal-overlay">
@@ -1073,33 +1208,6 @@
         <div style="display:flex; justify-content:flex-end; gap:0.5rem; margin-top:1rem;">
           <button type="button" class="btn btn-secondary" onclick="closeModal('modal-triage')">Cancel</button>
           <button type="submit" id="triage-submit-btn" class="btn btn-primary">Save & Log to Audit DB</button>
-        </div>
-      </form>
-    </div>
-  </div>
-
-  <!-- Modal: Deploy Security Patch -->
-  <div id="modal-patch" class="modal-overlay">
-    <div class="modal-box">
-      <div class="card-header" style="margin-bottom:1rem;">
-        <div class="card-title">Security Patch Deployment</div>
-        <button class="btn btn-secondary btn-sm" onclick="closeModal('modal-patch')">✕</button>
-      </div>
-
-      <form id="patch-form" onsubmit="handlePatchSubmit(event)">
-        <div class="form-group">
-          <label>Patch Identifier / Title</label>
-          <input type="text" id="patch-title" required value="SYSAD-PATCH-2026-Q4">
-        </div>
-
-        <div class="form-group">
-          <label>Deployment Details & Scope</label>
-          <textarea id="patch-details" rows="3" required placeholder="Security updates, kernel hardening, vulnerability patches..."></textarea>
-        </div>
-
-        <div style="display:flex; justify-content:flex-end; gap:0.5rem; margin-top:1rem;">
-          <button type="button" class="btn btn-secondary" onclick="closeModal('modal-patch')">Cancel</button>
-          <button type="submit" class="btn btn-primary">Deploy Patch</button>
         </div>
       </form>
     </div>
@@ -1308,14 +1416,6 @@
           </label>
 
           <label style="display:flex; align-items:flex-start; gap:0.5rem; background:#0f172a; padding:0.65rem 0.8rem; border-radius:var(--radius-sm); border:1px solid #334155; cursor:pointer;">
-            <input type="checkbox" id="modal-perm-patch" style="margin-top:2px;">
-            <div>
-              <strong style="font-size:0.85rem; color:var(--text-main); display:block;">Manage Patches</strong>
-              <span style="font-size:0.72rem; color:var(--text-muted);">Deploy software and system patches</span>
-            </div>
-          </label>
-
-          <label style="display:flex; align-items:flex-start; gap:0.5rem; background:#0f172a; padding:0.65rem 0.8rem; border-radius:var(--radius-sm); border:1px solid #334155; cursor:pointer;">
             <input type="checkbox" id="modal-perm-audit" style="margin-top:2px;">
             <div>
               <strong style="font-size:0.85rem; color:var(--text-main); display:block;">View Audit Logs</strong>
@@ -1340,6 +1440,6 @@
   <!-- Toast Notification Container -->
   <div id="toast-container"></div>
 
-  <script src="/static/js/app.js?v=20261112f"></script>
+  <script src="/static/js/app.js?v=20261204d"></script>
 </body>
 </html>
