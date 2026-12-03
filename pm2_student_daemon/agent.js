@@ -16,7 +16,7 @@ const SERVER_HOST = process.env.SYSAD_SERVER_HOST || '127.0.0.1';
 const SERVER_PORT = process.env.SYSAD_SERVER_PORT || 8000;
 const REPORT_PATH = '/api/telemetry/report';
 const INTERVAL_MS = 5000;
-const STUDENT_USERNAME = process.env.STUDENT_USER || 'alex.student';
+const STUDENT_USERNAME = process.env.STUDENT_USER || process.env.USERNAME || 'alex.student';
 
 // Try loading systeminformation package as specified in requirements
 let si = null;

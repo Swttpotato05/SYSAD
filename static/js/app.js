@@ -73,7 +73,7 @@ async function apiCall(endpoint, method = 'GET', body = null, showErrorToast = t
 // -------------------------------------------------------------
 async function verifySession() {
   try {
-    const res = await apiCall('/api/auth/session', 'GET');
+    const res = await apiCall('/api/auth/session', 'GET', null, false);
     if (res.authenticated && res.user) {
       currentUser = res.user;
       if (currentUser && currentUser.full_name) {
@@ -111,7 +111,9 @@ async function handleStudentRegistration(e) {
   e.preventDefault();
   const fullName = document.getElementById('reg-fullname').value.trim();
   const username = document.getElementById('reg-username').value.trim().toLowerCase();
+  const email = document.getElementById('reg-email').value.trim().toLowerCase();
   const department = document.getElementById('reg-department').value;
+  const yearLevel = document.getElementById('reg-year-level').value;
   const password = document.getElementById('reg-password').value;
   const confirmPassword = document.getElementById('reg-password-confirm').value;
 
@@ -129,7 +131,9 @@ async function handleStudentRegistration(e) {
     const res = await apiCall('/api/auth/register-student', 'POST', {
       full_name: fullName,
       username,
+      email,
       department,
+      year_level: yearLevel,
       password
     });
 
@@ -256,12 +260,54 @@ function renderRoleDashboard() {
 async function loadStudentData() {
   if (!currentUser) return;
 
+  // Automatically bind currently active student to workstation telemetry
+  try {
+    apiCall('/api/telemetry/bind-student', 'POST', { username: currentUser.username });
+  } catch (e) {}
+
   // Welcome banner & account status
   document.getElementById('student-welcome-msg').innerText =
     `Logged in as ${currentUser.full_name} • Department: ${currentUser.department || 'Information Technology'}`;
   document.getElementById('student-lifecycle-status').innerText = currentUser.status.toUpperCase();
   const tokenDisplay = document.getElementById('student-token-display');
   if (tokenDisplay) tokenDisplay.innerText = authToken;
+
+  // Check student RBAC permissions (Single Account & Role Enforcement)
+  if (currentUser.permissions) {
+    const canSubmit = (currentUser.permissions.can_submit_tickets !== 0);
+    const submitBtn = document.getElementById('student-submit-btn');
+    const titleInput = document.getElementById('student-prob-title');
+    const descInput = document.getElementById('student-prob-desc');
+    let permAlert = document.getElementById('student-submit-perm-alert');
+
+    if (!canSubmit) {
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.innerText = 'Ticket Submission Restricted by Policy';
+        submitBtn.style.opacity = '0.5';
+        submitBtn.style.cursor = 'not-allowed';
+      }
+      if (titleInput) titleInput.disabled = true;
+      if (descInput) descInput.disabled = true;
+      if (!permAlert && submitBtn) {
+        permAlert = document.createElement('div');
+        permAlert.id = 'student-submit-perm-alert';
+        permAlert.style.cssText = 'background:rgba(244,63,94,0.12); border:1px solid var(--accent-rose); color:#fca5a5; padding:0.6rem 0.9rem; border-radius:var(--radius-sm); font-size:0.8rem; margin-top:0.75rem; line-height:1.4;';
+        permAlert.innerHTML = '<strong>Account Policy Restriction:</strong> An Administrator has restricted your account from submitting new problem tickets.';
+        submitBtn.parentNode.insertBefore(permAlert, submitBtn.nextSibling);
+      }
+    } else {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.innerText = 'Submit to Troubleshooting Ledger';
+        submitBtn.style.opacity = '1';
+        submitBtn.style.cursor = 'pointer';
+      }
+      if (titleInput) titleInput.disabled = false;
+      if (descInput) descInput.disabled = false;
+      if (permAlert) permAlert.remove();
+    }
+  }
 
   // Load student tickets
   try {
@@ -271,34 +317,38 @@ async function loadStudentData() {
     tbody.innerHTML = '';
 
     const countEl = document.getElementById('student-ticket-count');
-    if (countEl) countEl.innerText = res.tickets.length;
+    if (countEl) countEl.innerText = res.tickets ? res.tickets.length : 0;
 
-    if (res.tickets.length === 0) {
+    if (res.restricted || (currentUser.permissions && currentUser.permissions.can_view_own_tickets === 0)) {
+      tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; color:#fca5a5; padding:1.5rem; background:rgba(244,63,94,0.06);">Ticket history viewing has been restricted for your account by an Administrator RBAC policy.</td></tr>`;
+    } else if (!res.tickets || res.tickets.length === 0) {
       tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; color:var(--text-muted); padding:1.5rem;">No tickets submitted yet. Use the form above to report a problem.</td></tr>`;
-      return;
+    } else {
+      res.tickets.forEach(t => {
+        const tr = document.createElement('tr');
+        const priBadge = getPriorityBadge(t.priority);
+        tr.innerHTML = `
+          <td style="font-family:monospace; font-weight:700; color:var(--accent-cyan);">${t.ticket_code}</td>
+          <td><strong>${escapeHtml(t.title)}</strong><div style="font-size:0.75rem; color:var(--text-muted);">${escapeHtml(t.description)}</div></td>
+          <td>${t.category}</td>
+          <td><span class="badge ${priBadge}">${t.priority}</span></td>
+          <td><span class="badge" style="background:#243452;">${t.status}</span></td>
+          <td>${t.assigned_to || 'Pending Triage'}</td>
+          <td style="font-size:0.78rem; color:${t.resolution_notes ? 'var(--accent-green)' : 'var(--text-muted)'};">${t.resolution_notes ? escapeHtml(t.resolution_notes) : 'In Queue / Investigation'}</td>
+          <td style="font-size:0.75rem; color:var(--text-muted);">${formatDateTime(t.updated_at)}</td>
+        `;
+        tbody.appendChild(tr);
+      });
     }
-
-    res.tickets.forEach(t => {
-      const tr = document.createElement('tr');
-      const priBadge = getPriorityBadge(t.priority);
-      tr.innerHTML = `
-        <td style="font-family:monospace; font-weight:700; color:var(--accent-cyan);">${t.ticket_code}</td>
-        <td><strong>${escapeHtml(t.title)}</strong><div style="font-size:0.75rem; color:var(--text-muted);">${escapeHtml(t.description)}</div></td>
-        <td>${t.category}</td>
-        <td><span class="badge ${priBadge}">${t.priority}</span></td>
-        <td><span class="badge" style="background:#243452;">${t.status}</span></td>
-        <td>${t.assigned_to || 'Pending Triage'}</td>
-        <td style="font-size:0.78rem; color:${t.resolution_notes ? 'var(--accent-green)' : 'var(--text-muted)'};">${t.resolution_notes ? escapeHtml(t.resolution_notes) : 'In Queue / Investigation'}</td>
-        <td style="font-size:0.75rem; color:var(--text-muted);">${formatDateTime(t.updated_at)}</td>
-      `;
-      tbody.appendChild(tr);
-    });
   } catch (err) {}
 
   // Load workstation telemetry
   try {
     await loadStudentWorkstations();
   } catch (e) {}
+
+  // Start continuous real-time telemetry polling for student agent widget
+  startStudentTelemetryPolling();
 
   // Check and display security violation notices for this student
   try {
@@ -394,26 +444,22 @@ function switchITView(viewId) {
   document.getElementById('it-view-ledger').style.display = viewId === 'ledger' ? 'block' : 'none';
   document.getElementById('it-view-directory').style.display = viewId === 'directory' ? 'block' : 'none';
   document.getElementById('it-view-telemetry').style.display = viewId === 'telemetry' ? 'block' : 'none';
-  const opsView = document.getElementById('it-view-operations');
-  if (opsView) opsView.style.display = viewId === 'operations' ? 'block' : 'none';
 
   if (viewId === 'ledger') loadTickets();
   else if (viewId === 'directory') loadUsers();
   else if (viewId === 'telemetry') { loadAlerts(); fetchTelemetry(); }
-  else if (viewId === 'operations') { loadFirewallRules(); loadServerConfig(); }
 }
 
 async function loadITStaffData() {
   if (!currentUser) return;
+  const cleanItName = (currentUser.full_name || '').replace(/\s*\(IT Tech\)/gi, '').trim();
   document.getElementById('itstaff-welcome-msg').innerText =
-    `Operator: ${currentUser.full_name} (${currentUser.username}) • Department: ${currentUser.department}`;
+    `Operator: ${cleanItName} • Department: ${currentUser.department}`;
 
   await loadTickets();
   await loadUsers();
   await loadAlerts();
   await fetchTelemetry();
-  await loadFirewallRules();
-  await loadServerConfig();
   startTelemetryPolling();
 }
 
@@ -429,15 +475,12 @@ function switchAdminView(viewId) {
   document.getElementById('admin-view-monitoring').style.display = viewId === 'monitoring' ? 'block' : 'none';
   document.getElementById('admin-view-directory').style.display = viewId === 'directory' ? 'block' : 'none';
   document.getElementById('admin-view-ledger').style.display = viewId === 'ledger' ? 'block' : 'none';
-  const opsView = document.getElementById('admin-view-operations');
-  if (opsView) opsView.style.display = viewId === 'operations' ? 'block' : 'none';
   document.getElementById('admin-view-audit').style.display = viewId === 'audit' ? 'block' : 'none';
 
   if (viewId === 'rbac') loadRbacMatrix();
   else if (viewId === 'monitoring') { loadAlerts(); loadMaintenance(); fetchTelemetry(); }
   else if (viewId === 'directory') loadUsers();
   else if (viewId === 'ledger') loadTickets();
-  else if (viewId === 'operations') { loadFirewallRules(); loadServerConfig(); loadForbiddenUrls(); }
   else if (viewId === 'audit') loadAuditLogs();
 }
 
@@ -452,9 +495,6 @@ async function loadAdminData() {
   await loadUsers();
   await loadAlerts();
   await loadMaintenance();
-  await loadFirewallRules();
-  await loadServerConfig();
-  await loadForbiddenUrls();
   await loadAuditLogs();
   startTelemetryPolling();
 }
@@ -678,7 +718,10 @@ function renderUsersTable(tbody, users, canDelete) {
         <div style="font-size:0.75rem; color:var(--text-muted);">${escapeHtml(u.username)} • ${escapeHtml(u.email)}</div>
       </td>
       <td><span class="role-badge ${roleClean}">${u.role}</span></td>
-      <td>${escapeHtml(u.department || 'General')}</td>
+      <td>
+        <div>${escapeHtml(u.department || 'General')}</div>
+        ${u.year_level ? `<div style="font-size:0.75rem; color:var(--text-muted);">${escapeHtml(u.year_level)}</div>` : ''}
+      </td>
       <td>
         ${isPending
           ? `<span class="badge" style="background:rgba(245, 158, 11, 0.2); color:#fbbf24; border:1px solid #f59e0b; font-weight:600;">Pending Approval</span>`
@@ -777,6 +820,19 @@ async function handleAccountProvision(e) {
 // -------------------------------------------------------------
 // Security & Telemetry (Process 4.0)
 // -------------------------------------------------------------
+function startStudentTelemetryPolling() {
+  if (telemetryInterval) clearInterval(telemetryInterval);
+  loadStudentWorkstations();
+  telemetryInterval = setInterval(() => {
+    if (currentUser && currentUser.role === 'Student') {
+      loadStudentWorkstations();
+    } else {
+      clearInterval(telemetryInterval);
+      telemetryInterval = null;
+    }
+  }, 4000);
+}
+
 function startTelemetryPolling() {
   if (telemetryInterval) clearInterval(telemetryInterval);
   if (!currentUser || (currentUser.role !== 'IT Staff' && currentUser.role !== 'Administrator')) {
@@ -990,23 +1046,46 @@ function renderStudentWorkstationWidget(workstations) {
   const offlineView = document.getElementById('student-agent-offline-view');
   if (!badge) return;
 
-  const myWs = workstations.find(w => currentUser && w.student_username === currentUser.username) || workstations[0];
+  if (!workstations || workstations.length === 0) {
+    badge.className = 'badge';
+    badge.style.background = '#243452';
+    badge.style.color = '#94a3b8';
+    badge.innerText = 'No Agents Detected';
+    if (metricsView) metricsView.style.display = 'none';
+    if (offlineView) offlineView.style.display = 'block';
+    return;
+  }
+
+  // Find workstation for currently logged-in student, or local machine
+  const myWs = workstations.find(w => currentUser && w.student_username === currentUser.username)
+            || workstations.find(w => w.ip_address === '127.0.0.1' || w.status === 'ONLINE')
+            || workstations[0];
 
   if (myWs && myWs.status === 'ONLINE') {
     badge.className = 'badge badge-active';
+    badge.style.background = '';
+    badge.style.color = '';
     badge.innerText = 'Agent Active';
     if (metricsView) metricsView.style.display = 'block';
     if (offlineView) offlineView.style.display = 'none';
 
-    document.getElementById('student-agent-hostname').innerText = myWs.hostname;
-    document.getElementById('student-agent-cpu').innerText = `${myWs.cpu_load.toFixed(1)}%`;
-    document.getElementById('student-agent-cpu-bar').style.width = `${Math.min(100, myWs.cpu_load)}%`;
+    const hostEl = document.getElementById('student-agent-hostname');
+    if (hostEl) hostEl.innerText = myWs.hostname;
     
-    document.getElementById('student-agent-ram').innerText = `${myWs.ram_usage_pct.toFixed(1)}% (${myWs.ram_used_mb.toFixed(0)} MB)`;
-    document.getElementById('student-agent-ram-bar').style.width = `${Math.min(100, myWs.ram_usage_pct)}%`;
+    const cpuEl = document.getElementById('student-agent-cpu');
+    if (cpuEl) cpuEl.innerText = `${myWs.cpu_load.toFixed(1)}%`;
+    const cpuBar = document.getElementById('student-agent-cpu-bar');
+    if (cpuBar) cpuBar.style.width = `${Math.min(100, myWs.cpu_load)}%`;
     
-    document.getElementById('student-agent-disk').innerText = `${myWs.disk_usage_pct.toFixed(1)}% (${myWs.disk_used_gb.toFixed(1)} GB)`;
-    document.getElementById('student-agent-disk-bar').style.width = `${Math.min(100, myWs.disk_usage_pct)}%`;
+    const ramEl = document.getElementById('student-agent-ram');
+    if (ramEl) ramEl.innerText = `${myWs.ram_usage_pct.toFixed(1)}% (${myWs.ram_used_mb.toFixed(0)} MB)`;
+    const ramBar = document.getElementById('student-agent-ram-bar');
+    if (ramBar) ramBar.style.width = `${Math.min(100, myWs.ram_usage_pct)}%`;
+    
+    const diskEl = document.getElementById('student-agent-disk');
+    if (diskEl) diskEl.innerText = `${myWs.disk_usage_pct.toFixed(1)}% (${myWs.disk_used_gb.toFixed(1)} GB)`;
+    const diskBar = document.getElementById('student-agent-disk-bar');
+    if (diskBar) diskBar.style.width = `${Math.min(100, myWs.disk_usage_pct)}%`;
   } else {
     badge.className = 'badge';
     badge.style.background = '#243452';
@@ -1195,34 +1274,292 @@ async function loadMaintenance() {
 }
 
 // -------------------------------------------------------------
-// RBAC Matrix (Process 1.0)
+// RBAC Matrix (Process 1.0 & Outcome 2: Roles and Permissions)
 // -------------------------------------------------------------
+let cachedRbacData = null;
+let currentModalStudentUsername = null;
+
 async function loadRbacMatrix() {
   try {
     const res = await apiCall('/api/rbac/roles');
-    const tbody = document.querySelector('#admin-rbac-table tbody');
-    if (!tbody) return;
-    tbody.innerHTML = '';
+    cachedRbacData = res || { roles: [], student_accounts: [] };
 
-    res.roles.forEach(r => {
-      const tr = document.createElement('tr');
-      tr.innerHTML = `
-        <td><strong>${r.role_name}</strong><div style="font-size:0.72rem; color:var(--text-muted);">${escapeHtml(r.description || '')}</div></td>
-        <td><input type="checkbox" id="perm-submit-${r.role_name}" ${r.can_submit_tickets ? 'checked' : ''}></td>
-        <td><input type="checkbox" id="perm-viewown-${r.role_name}" ${r.can_view_own_tickets ? 'checked' : ''}></td>
-        <td><input type="checkbox" id="perm-users-${r.role_name}" ${r.can_manage_users ? 'checked' : ''}></td>
-        <td><input type="checkbox" id="perm-triage-${r.role_name}" ${r.can_triage_tickets ? 'checked' : ''}></td>
-        <td><input type="checkbox" id="perm-telemetry-${r.role_name}" ${r.can_view_telemetry ? 'checked' : ''}></td>
-        <td><input type="checkbox" id="perm-backup-${r.role_name}" ${r.can_manage_backups ? 'checked' : ''}></td>
-        <td><input type="checkbox" id="perm-patch-${r.role_name}" ${r.can_manage_patches ? 'checked' : ''}></td>
-        <td><input type="checkbox" id="perm-audit-${r.role_name}" ${r.can_view_audit_logs ? 'checked' : ''}></td>
-        <td>
-          <button class="btn btn-secondary btn-sm" onclick="saveRbacRole('${r.role_name}')">Save</button>
-        </td>
-      `;
-      tbody.appendChild(tr);
-    });
+    // Fallback: if student_accounts is missing or empty, fetch from /api/directory/users
+    if (!cachedRbacData.student_accounts || cachedRbacData.student_accounts.length === 0) {
+      try {
+        const uRes = await apiCall('/api/directory/users?role=Student');
+        if (uRes && uRes.users) {
+          cachedRbacData.student_accounts = uRes.users.map(u => ({
+            id: u.id,
+            username: u.username,
+            full_name: u.full_name,
+            email: u.email,
+            department: u.department,
+            year_level: u.year_level,
+            status: u.status,
+            has_custom_permissions: false
+          }));
+        }
+      } catch (fallbackErr) {}
+    }
+
+    renderRbacTable();
+    renderStudentRbacTable();
   } catch (err) {}
+}
+
+function renderRbacTable() {
+  if (!cachedRbacData || !cachedRbacData.roles) return;
+  const tbody = document.querySelector('#admin-rbac-table tbody');
+  if (!tbody) return;
+  tbody.innerHTML = '';
+
+  cachedRbacData.roles.forEach(r => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td>
+        <strong>${escapeHtml(r.role_name)}</strong>
+        <div style="font-size:0.72rem; color:var(--text-muted);">${escapeHtml(r.description || '')}</div>
+      </td>
+      <td><input type="checkbox" id="perm-submit-${r.role_name}" ${r.can_submit_tickets ? 'checked' : ''}></td>
+      <td><input type="checkbox" id="perm-viewown-${r.role_name}" ${r.can_view_own_tickets ? 'checked' : ''}></td>
+      <td><input type="checkbox" id="perm-users-${r.role_name}" ${r.can_manage_users ? 'checked' : ''}></td>
+      <td><input type="checkbox" id="perm-triage-${r.role_name}" ${r.can_triage_tickets ? 'checked' : ''}></td>
+      <td><input type="checkbox" id="perm-telemetry-${r.role_name}" ${r.can_view_telemetry ? 'checked' : ''}></td>
+      <td><input type="checkbox" id="perm-backup-${r.role_name}" ${r.can_manage_backups ? 'checked' : ''}></td>
+      <td><input type="checkbox" id="perm-patch-${r.role_name}" ${r.can_manage_patches ? 'checked' : ''}></td>
+      <td><input type="checkbox" id="perm-audit-${r.role_name}" ${r.can_view_audit_logs ? 'checked' : ''}></td>
+      <td>
+        <button class="btn btn-secondary btn-sm" onclick="saveRbacRole('${r.role_name}')">Save</button>
+      </td>
+    `;
+    tbody.appendChild(tr);
+  });
+}
+
+function renderStudentRbacTable() {
+  if (!cachedRbacData) return;
+  const tbody = document.getElementById('admin-student-rbac-tbody');
+  if (!tbody) return;
+  tbody.innerHTML = '';
+
+  const accounts = cachedRbacData.student_accounts || [];
+  const searchInput = document.getElementById('rbac-student-search');
+  const search = (searchInput ? searchInput.value : '').toLowerCase().trim();
+
+  if (accounts.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color:var(--text-muted); padding:1.5rem;">No student accounts registered in directory.</td></tr>`;
+    return;
+  }
+
+  const filtered = accounts.filter(s => {
+    if (!search) return true;
+    const uName = (s.username || '').toLowerCase();
+    const fName = (s.full_name || '').toLowerCase();
+    const dept = (s.department || '').toLowerCase();
+    const yLvl = (s.year_level || '').toLowerCase();
+    const email = (s.email || '').toLowerCase();
+    return uName.includes(search) ||
+           fName.includes(search) ||
+           dept.includes(search) ||
+           yLvl.includes(search) ||
+           email.includes(search);
+  });
+
+  if (filtered.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color:var(--text-muted); padding:1.5rem;">No student accounts found matching "<strong>${escapeHtml(search)}</strong>". <a href="javascript:void(0)" onclick="clearStudentRbacSearch()" style="color:var(--accent-cyan); text-decoration:underline; margin-left:6px;">Clear Search</a></td></tr>`;
+    return;
+  }
+
+  const defaultRole = cachedRbacData.roles ? cachedRbacData.roles.find(r => r.role_name === 'Student') || {} : {};
+
+  filtered.forEach(s => {
+    const isCustom = !!s.has_custom_permissions;
+    const effPerms = isCustom ? s : defaultRole;
+
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td>
+        <strong style="color:var(--text-main); font-size:0.9rem;">${escapeHtml(s.full_name)}</strong>
+        <div style="font-size:0.75rem; color:var(--text-muted); font-family:monospace;">${escapeHtml(s.username)} • ${escapeHtml(s.email)}</div>
+      </td>
+      <td>
+        <div>${escapeHtml(s.department || 'General')}</div>
+        <div style="font-size:0.75rem; color:var(--text-muted);">${escapeHtml(s.year_level || '1st Year')}</div>
+      </td>
+      <td>
+        ${isCustom ? `
+          <span class="badge" style="background:rgba(6, 182, 212, 0.15); color:var(--accent-cyan); border:1px solid var(--accent-cyan); font-weight:600;">Single Account Override</span>
+          <div style="font-size:0.7rem; color:var(--text-muted); margin-top:2px;">Custom enforced permissions</div>
+        ` : `
+          <span class="badge" style="background:#243452; color:#94a3b8;">Inherited (Role Default)</span>
+          <div style="font-size:0.7rem; color:var(--text-muted); margin-top:2px;">Global Student policy</div>
+        `}
+      </td>
+      <td>
+        <div style="display:flex; flex-wrap:wrap; gap:3px; max-width:260px;">
+          ${effPerms.can_submit_tickets ? `<span class="badge" style="background:#064e3b; color:#34d399; font-size:0.68rem; padding:0.15rem 0.35rem;">Submit</span>` : `<span class="badge" style="background:#24161a; color:#f87171; font-size:0.68rem; padding:0.15rem 0.35rem; text-decoration:line-through;">Submit</span>`}
+          ${effPerms.can_view_own_tickets ? `<span class="badge" style="background:#0f2d4a; color:#38bdf8; font-size:0.68rem; padding:0.15rem 0.35rem;">View</span>` : ''}
+          ${effPerms.can_view_telemetry ? `<span class="badge" style="background:#3b0764; color:#c084fc; font-size:0.68rem; padding:0.15rem 0.35rem;">Telemetry</span>` : ''}
+          ${effPerms.can_manage_users ? `<span class="badge" style="background:#4c0519; color:#f43f5e; font-size:0.68rem; padding:0.15rem 0.35rem;">Users</span>` : ''}
+          ${effPerms.can_triage_tickets ? `<span class="badge" style="background:#78350f; color:#fbbf24; font-size:0.68rem; padding:0.15rem 0.35rem;">Triage</span>` : ''}
+          ${effPerms.can_manage_backups ? `<span class="badge" style="background:#1e1b4b; color:#818cf8; font-size:0.68rem; padding:0.15rem 0.35rem;">Backups</span>` : ''}
+          ${effPerms.can_manage_patches ? `<span class="badge" style="background:#1e1b4b; color:#818cf8; font-size:0.68rem; padding:0.15rem 0.35rem;">Patches</span>` : ''}
+          ${effPerms.can_view_audit_logs ? `<span class="badge" style="background:#1e1b4b; color:#818cf8; font-size:0.68rem; padding:0.15rem 0.35rem;">Audit</span>` : ''}
+        </div>
+      </td>
+      <td style="text-align:right;">
+        <div style="display:flex; justify-content:flex-end; gap:0.4rem;">
+          <button class="btn btn-primary btn-sm" onclick="openStudentPolicyModal('${escapeHtml(s.username)}')">Enforce Permissions</button>
+          ${isCustom ? `
+            <button class="btn btn-secondary btn-sm" onclick="resetSingleAccountRbac('${escapeHtml(s.username)}')">Reset</button>
+          ` : ''}
+        </div>
+      </td>
+    `;
+    tbody.appendChild(tr);
+  });
+}
+
+function clearStudentRbacSearch() {
+  const input = document.getElementById('rbac-student-search');
+  if (input) input.value = '';
+  renderStudentRbacTable();
+}
+
+function filterStudentRbacTable() {
+  renderStudentRbacTable();
+}
+
+// -------------------------------------------------------------
+// Modal: Enforce Single Student Account Permissions
+// -------------------------------------------------------------
+function openStudentPolicyModal(username) {
+  let s = (cachedRbacData && cachedRbacData.student_accounts) 
+    ? cachedRbacData.student_accounts.find(a => a.username === username)
+    : null;
+
+  currentModalStudentUsername = username;
+  const userInp = document.getElementById('modal-student-policy-username');
+  if (userInp) userInp.value = username;
+
+  const subEl = document.getElementById('modal-student-policy-subtitle');
+  if (subEl) {
+    subEl.innerText = s 
+      ? `Student: ${s.full_name} (${s.username}) • ${s.department || 'General'} (${s.year_level || '1st Year'})`
+      : `Student Account: ${username}`;
+  }
+
+  const defaultRole = (cachedRbacData && cachedRbacData.roles) 
+    ? (cachedRbacData.roles.find(r => r.role_name === 'Student') || {})
+    : { can_submit_tickets: 1, can_view_own_tickets: 1 };
+
+  let isCustom = s ? !!s.has_custom_permissions : false;
+  let effPerms = isCustom ? s : { ...defaultRole };
+
+  const stateBadge = document.getElementById('modal-student-policy-state');
+  if (stateBadge) {
+    if (isCustom) {
+      stateBadge.className = 'badge';
+      stateBadge.style.background = 'rgba(6, 182, 212, 0.2)';
+      stateBadge.style.color = 'var(--accent-cyan)';
+      stateBadge.style.border = '1px solid var(--accent-cyan)';
+      stateBadge.innerText = 'Single Account Override Active';
+    } else {
+      stateBadge.className = 'badge';
+      stateBadge.style.background = '#243452';
+      stateBadge.style.color = '#94a3b8';
+      stateBadge.style.border = 'none';
+      stateBadge.innerText = 'Inheriting Global Student Defaults';
+    }
+  }
+
+  const deptEl = document.getElementById('modal-student-policy-dept');
+  if (deptEl) {
+    deptEl.innerText = s ? `${s.department || 'Information Technology'} • ${s.year_level || '1st Year'}` : 'Student Account';
+  }
+
+  const resetBtn = document.getElementById('modal-btn-reset-policy');
+  if (resetBtn) {
+    resetBtn.style.display = isCustom ? 'inline-block' : 'none';
+  }
+
+  // Pre-fill modal checkboxes directly from cached policy data
+  const setChk = (id, val) => {
+    const el = document.getElementById(id);
+    if (el) el.checked = (val === 1 || val === true);
+  };
+
+  setChk('modal-perm-submit', effPerms.can_submit_tickets);
+  setChk('modal-perm-viewown', effPerms.can_view_own_tickets);
+  setChk('modal-perm-telemetry', effPerms.can_view_telemetry);
+  setChk('modal-perm-triage', effPerms.can_triage_tickets);
+  setChk('modal-perm-users', effPerms.can_manage_users);
+  setChk('modal-perm-backup', effPerms.can_manage_backups);
+  setChk('modal-perm-patch', effPerms.can_manage_patches);
+  setChk('modal-perm-audit', effPerms.can_view_audit_logs);
+
+  openModal('modal-student-policy');
+}
+
+async function handleSaveStudentPolicy(e) {
+  e.preventDefault();
+  const username = document.getElementById('modal-student-policy-username').value;
+  if (!username) return;
+
+  const body = {
+    username: username,
+    can_submit_tickets: document.getElementById('modal-perm-submit').checked,
+    can_view_own_tickets: document.getElementById('modal-perm-viewown').checked,
+    can_manage_users: document.getElementById('modal-perm-users').checked,
+    can_triage_tickets: document.getElementById('modal-perm-triage').checked,
+    can_view_telemetry: document.getElementById('modal-perm-telemetry').checked,
+    can_manage_backups: document.getElementById('modal-perm-backup').checked,
+    can_manage_patches: document.getElementById('modal-perm-patch').checked,
+    can_view_audit_logs: document.getElementById('modal-perm-audit').checked
+  };
+
+  try {
+    let res;
+    try {
+      res = await apiCall('/api/rbac/user-permissions/update', 'POST', body, false);
+    } catch (err404) {
+      // Resilient fallback to roles update
+      res = await apiCall('/api/rbac/roles/update', 'POST', body, true);
+    }
+    showToast(res.message || 'Single account policy saved', 'success');
+    closeModal('modal-student-policy');
+    await loadRbacMatrix();
+    loadAuditLogs();
+  } catch (err) {
+    showToast(err.message || 'Failed to save student policy', 'error');
+  }
+}
+
+async function resetCurrentModalStudentPolicy() {
+  const username = currentModalStudentUsername;
+  if (!username) return;
+  closeModal('modal-student-policy');
+  await resetSingleAccountRbac(username);
+}
+
+async function resetSingleAccountRbac(username) {
+  if (!confirm(`Are you sure you want to reset permissions for '${username}' back to the global Student role defaults?`)) {
+    return;
+  }
+  try {
+    let res;
+    try {
+      res = await apiCall('/api/rbac/user-permissions/reset', 'POST', { username }, false);
+    } catch (err404) {
+      res = await apiCall('/api/rbac/roles/update', 'POST', { username, reset: true }, true);
+    }
+    showToast(res.message || 'Permissions reset to defaults', 'success');
+    await loadRbacMatrix();
+    loadAuditLogs();
+  } catch (err) {
+    showToast(err.message || 'Failed to reset student policy', 'error');
+  }
 }
 
 async function saveRbacRole(roleName) {
@@ -1241,6 +1578,7 @@ async function saveRbacRole(roleName) {
   try {
     const res = await apiCall('/api/rbac/roles/update', 'POST', body);
     showToast(res.message, 'success');
+    await loadRbacMatrix();
     loadAuditLogs();
   } catch (err) {}
 }
@@ -1675,6 +2013,11 @@ async function testWebFilterAccess() {
 // -------------------------------------------------------------
 // Helper Utilities
 // -------------------------------------------------------------
+function openModal(id) {
+  const el = document.getElementById(id);
+  if (el) el.classList.add('open');
+}
+
 function closeModal(id) {
   const el = document.getElementById(id);
   if (el) el.classList.remove('open');

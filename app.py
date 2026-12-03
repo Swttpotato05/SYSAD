@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import sys
 import threading
@@ -45,7 +46,7 @@ def get_session_user(token: str):
     with get_db_connection(USER_ROLES_DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute("""
-            SELECT s.token, s.user_id, s.username, s.role, u.full_name, u.email, u.status, u.department, u.must_rotate_password, u.password_changed_at
+            SELECT s.token, s.user_id, s.username, s.role, u.full_name, u.email, u.status, u.department, u.year_level, u.must_rotate_password, u.password_changed_at
             FROM sessions s
             JOIN users u ON s.user_id = u.id
             WHERE s.token = ?
@@ -56,7 +57,20 @@ def get_session_user(token: str):
             cursor.execute("SELECT * FROM roles WHERE role_name = ?", (row["role"],))
             role_info = cursor.fetchone()
             perms = dict(role_info) if role_info else {}
+
             user_data = dict(row)
+            # Check if there are single-account permission overrides (Single Account RBAC Enforcement)
+            cursor.execute("SELECT * FROM user_permissions WHERE user_id = ?", (row["user_id"],))
+            user_override = cursor.fetchone()
+            if user_override:
+                u_dict = dict(user_override)
+                for k, v in u_dict.items():
+                    if k not in ("user_id", "username", "updated_at") and v is not None:
+                        perms[k] = v
+                user_data["has_custom_permissions"] = True
+            else:
+                user_data["has_custom_permissions"] = False
+
             if user_data.get("full_name"):
                 user_data["full_name"] = re.sub(r'\s*\(SysAdmin\)', '', str(user_data["full_name"]), flags=re.IGNORECASE).strip()
             user_data["permissions"] = perms
@@ -460,7 +474,69 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                 cursor = conn.cursor()
                 cursor.execute("SELECT * FROM roles")
                 roles = [dict(r) for r in cursor.fetchall()]
-                self.send_json({"success": True, "roles": roles})
+
+                # Granular RBAC: Return single student accounts with override state
+                cursor.execute("""
+                    SELECT u.id, u.username, u.full_name, u.email, u.department, u.year_level, u.status,
+                           p.can_submit_tickets, p.can_view_own_tickets, p.can_manage_users,
+                           p.can_triage_tickets, p.can_view_telemetry, p.can_manage_backups,
+                           p.can_manage_patches, p.can_manage_firewall, p.can_view_audit_logs,
+                           p.updated_at
+                    FROM users u
+                    LEFT JOIN user_permissions p ON u.id = p.user_id
+                    WHERE u.role = 'Student'
+                    ORDER BY u.full_name ASC
+                """)
+                student_accounts = []
+                for s in cursor.fetchall():
+                    s_dict = dict(s)
+                    s_dict["has_custom_permissions"] = (s_dict["updated_at"] is not None)
+                    student_accounts.append(s_dict)
+
+                self.send_json({
+                    "success": True,
+                    "roles": roles,
+                    "student_accounts": student_accounts
+                })
+            return
+
+        elif path == "/api/rbac/user-permissions":
+            username = query_params.get("username", [None])[0]
+            if not username:
+                self.send_error_json("Username query parameter required")
+                return
+
+            with get_db_connection(USER_ROLES_DB_PATH) as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT id, username, full_name, role FROM users WHERE username = ?", (username,))
+                u = cursor.fetchone()
+                if not u:
+                    self.send_error_json("User not found", 404)
+                    return
+
+                # Get role defaults
+                cursor.execute("SELECT * FROM roles WHERE role_name = ?", (u["role"],))
+                role_info = cursor.fetchone()
+                perms = dict(role_info) if role_info else {}
+
+                # Check if single account override exists
+                cursor.execute("SELECT * FROM user_permissions WHERE user_id = ?", (u["id"],))
+                user_override = cursor.fetchone()
+                is_custom = False
+                if user_override:
+                    is_custom = True
+                    for k, v in dict(user_override).items():
+                        if k not in ("user_id", "username", "updated_at") and v is not None:
+                            perms[k] = v
+
+                self.send_json({
+                    "success": True,
+                    "username": u["username"],
+                    "full_name": u["full_name"],
+                    "role": u["role"],
+                    "is_custom": is_custom,
+                    "permissions": perms
+                })
             return
 
         # Process 2.0: Identity Directory Manager (Outcome 1: Automated Account Management)
@@ -471,7 +547,7 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
 
             with get_db_connection(USER_ROLES_DB_PATH) as conn:
                 cursor = conn.cursor()
-                query = "SELECT id, username, full_name, email, role, status, department, last_login, created_at, password_changed_at, must_rotate_password FROM users WHERE 1=1"
+                query = "SELECT id, username, full_name, email, role, status, department, year_level, last_login, created_at, password_changed_at, must_rotate_password FROM users WHERE 1=1"
                 params = []
                 if status_filter and status_filter != "All":
                     query += " AND status = ?"
@@ -493,6 +569,11 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
             with get_db_connection(AUDIT_TICKET_DB_PATH) as conn:
                 cursor = conn.cursor()
                 if current_user and current_user["role"] == "Student":
+                    # Check single-account / role permission
+                    if current_user.get("permissions", {}).get("can_view_own_tickets") == 0:
+                        self.send_json({"success": True, "tickets": [], "restricted": True})
+                        return
+
                     cursor.execute("""
                         SELECT * FROM tickets
                         WHERE submitted_by_id = ? OR submitted_by_name = ?
@@ -708,6 +789,31 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
 
         # Client-Side Student Workstations Telemetry (Outcome 5 & Client Agent)
         elif path == "/api/telemetry/student-workstations":
+            # Check who the currently active or most recently logged in student is
+            current_student = None
+            try:
+                with get_db_connection(USER_ROLES_DB_PATH) as u_conn:
+                    u_cursor = u_conn.cursor()
+                    u_cursor.execute("""
+                        SELECT username FROM sessions 
+                        WHERE role = 'Student' AND expires_at > ?
+                        ORDER BY created_at DESC LIMIT 1
+                    """, (datetime.now().isoformat(),))
+                    act = u_cursor.fetchone()
+                    if act:
+                        current_student = act["username"]
+                    else:
+                        u_cursor.execute("""
+                            SELECT username FROM users 
+                            WHERE role = 'Student' AND last_login IS NOT NULL
+                            ORDER BY last_login DESC LIMIT 1
+                        """)
+                        rec = u_cursor.fetchone()
+                        if rec:
+                            current_student = rec["username"]
+            except Exception:
+                pass
+
             with get_db_connection(AUDIT_TICKET_DB_PATH) as conn:
                 cursor = conn.cursor()
                 cursor.execute("SELECT * FROM student_pc_telemetry ORDER BY last_heartbeat DESC")
@@ -715,7 +821,12 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                 
                 # Dynamic calculation of online/offline status (online if reported within last 20 seconds)
                 now = datetime.now()
+                my_host = socket.gethostname().upper()
                 for r in rows:
+                    # Dynamically bind local workstation student to active/recent student
+                    if current_student and (r["hostname"].upper() == my_host or r["ip_address"] in ("127.0.0.1", "::1")):
+                        r["student_username"] = current_student
+
                     try:
                         hb_time = datetime.fromisoformat(r["last_heartbeat"])
                         diff_sec = (now - hb_time).total_seconds()
@@ -805,6 +916,87 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         self.send_error_json(f"Endpoint not found: {path}", 404)
+
+    def handle_user_permissions_update(self, current_user, body):
+        username = body.get("username")
+        if not username:
+            self.send_error_json("Missing target username")
+            return
+
+        with get_db_connection(USER_ROLES_DB_PATH) as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT id, username, full_name, role FROM users WHERE username = ?", (username,))
+            target_user = cursor.fetchone()
+            if not target_user:
+                self.send_error_json(f"Target account '{username}' not found", 404)
+                return
+
+            fields = [
+                "can_submit_tickets", "can_view_own_tickets", "can_manage_users",
+                "can_triage_tickets", "can_view_telemetry", "can_manage_backups",
+                "can_manage_patches", "can_manage_firewall", "can_view_audit_logs"
+            ]
+
+            cursor.execute("SELECT * FROM roles WHERE role_name = ?", (target_user["role"],))
+            role_defaults = dict(cursor.fetchone() or {})
+
+            now_str = datetime.now().isoformat()
+            perm_values = {"updated_at": now_str}
+            changes_desc = []
+            for f in fields:
+                val = 1 if body.get(f, role_defaults.get(f, 0)) else 0
+                perm_values[f] = val
+                changes_desc.append(f"{f}={val}")
+
+            cursor.execute("""
+                INSERT INTO user_permissions (user_id, username, can_submit_tickets, can_view_own_tickets, can_manage_users,
+                                             can_triage_tickets, can_view_telemetry, can_manage_backups, can_manage_patches,
+                                             can_manage_firewall, can_view_audit_logs, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    username = excluded.username,
+                    can_submit_tickets = excluded.can_submit_tickets,
+                    can_view_own_tickets = excluded.can_view_own_tickets,
+                    can_manage_users = excluded.can_manage_users,
+                    can_triage_tickets = excluded.can_triage_tickets,
+                    can_view_telemetry = excluded.can_view_telemetry,
+                    can_manage_backups = excluded.can_manage_backups,
+                    can_manage_patches = excluded.can_manage_patches,
+                    can_manage_firewall = excluded.can_manage_firewall,
+                    can_view_audit_logs = excluded.can_view_audit_logs,
+                    updated_at = excluded.updated_at
+            """, (
+                target_user["id"], target_user["username"],
+                perm_values["can_submit_tickets"], perm_values["can_view_own_tickets"], perm_values["can_manage_users"],
+                perm_values["can_triage_tickets"], perm_values["can_view_telemetry"], perm_values["can_manage_backups"],
+                perm_values["can_manage_patches"], perm_values["can_manage_firewall"], perm_values["can_view_audit_logs"],
+                now_str
+            ))
+            conn.commit()
+
+        log_audit_event("PERMISSION_CHANGE", current_user["username"], current_user["role"],
+                        f"Granular single-account policy enforced on student '{target_user['username']}': {', '.join(changes_desc)}")
+
+        self.send_json({
+            "success": True,
+            "message": f"Single-account policy enforced successfully for '{target_user['username']}'"
+        })
+
+    def handle_user_permissions_reset(self, current_user, username):
+        with get_db_connection(USER_ROLES_DB_PATH) as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT id FROM users WHERE username = ?", (username,))
+            u = cursor.fetchone()
+            if u:
+                cursor.execute("DELETE FROM user_permissions WHERE user_id = ?", (u["id"],))
+                conn.commit()
+
+        log_audit_event("PERMISSION_CHANGE", current_user["username"], current_user["role"],
+                        f"Reverted single student account '{username}' permissions to default Student role policy")
+        self.send_json({
+            "success": True,
+            "message": f"Permissions for '{username}' successfully reset to Student role defaults"
+        })
 
     # -------------------------------------------------------------
     # POST Request Dispatcher
@@ -910,6 +1102,29 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                 cursor.execute("UPDATE users SET failed_attempts = 0, last_login = ? WHERE id = ?", (now_str, user_row["id"]))
                 conn.commit()
 
+            # If authenticated user is a Student, automatically associate with client workstation telemetry
+            if user_row["role"] == "Student":
+                try:
+                    with get_db_connection(AUDIT_TICKET_DB_PATH) as t_conn:
+                        t_cursor = t_conn.cursor()
+                        client_ip = self.client_address[0]
+                        if client_ip in ("127.0.0.1", "localhost", "::1"):
+                            t_cursor.execute("""
+                                UPDATE student_pc_telemetry
+                                SET student_username = ?
+                                WHERE ip_address IN ('127.0.0.1', 'localhost', '::1')
+                                   OR hostname = ?
+                            """, (user_row["username"], socket.gethostname()))
+                        else:
+                            t_cursor.execute("""
+                                UPDATE student_pc_telemetry
+                                SET student_username = ?
+                                WHERE ip_address = ?
+                            """, (user_row["username"], client_ip))
+                        t_conn.commit()
+                except Exception as e:
+                    print(f"[AUTH] Error linking student to workstation telemetry: {e}")
+
             # Check if password rotation is required (Outcome 3)
             rotation_notice = False
             if user_row["must_rotate_password"] == 1:
@@ -931,8 +1146,10 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/auth/register-student":
             full_name = body.get("full_name", "").strip()
             username = body.get("username", "").strip().lower()
+            email = body.get("email", "").strip().lower()
             password = body.get("password", "").strip()
             department = body.get("department", "Information Technology").strip()
+            year_level = body.get("year_level", "1st Year").strip()
 
             if not full_name:
                 self.send_error_json("Full Name is required", 400)
@@ -940,11 +1157,14 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
             if not username:
                 self.send_error_json("Username is required", 400)
                 return
+            if not email:
+                email = f"{username}@campus.edu"
+            if not year_level:
+                year_level = "1st Year"
             if len(password) < 6:
                 self.send_error_json("Password must be at least 6 characters", 400)
                 return
 
-            email = f"{username}@campus.edu"
             role = "Student"  # strictly locked to Student role for self-registration
 
             try:
@@ -958,15 +1178,15 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                     now_str = datetime.now().isoformat()
                     # Registration starts in 'Pending Approval' status awaiting Admin or IT Staff confirmation
                     cursor.execute("""
-                        INSERT INTO users (username, password_hash, full_name, email, role, status, department, last_login, created_at, password_changed_at, must_rotate_password)
-                        VALUES (?, ?, ?, ?, ?, 'Pending Approval', ?, ?, ?, ?, 0)
-                    """, (username, hash_password(password), full_name, email, role, department, now_str, now_str, now_str))
+                        INSERT INTO users (username, password_hash, full_name, email, role, status, department, year_level, last_login, created_at, password_changed_at, must_rotate_password)
+                        VALUES (?, ?, ?, ?, ?, 'Pending Approval', ?, ?, ?, ?, ?, 0)
+                    """, (username, hash_password(password), full_name, email, role, department, year_level, now_str, now_str, now_str))
                     new_user_id = cursor.lastrowid
                     conn.commit()
 
                 # Audit logging
                 log_audit_event("STUDENT_REGISTRATION_SUBMITTED", username, "Student",
-                                f"New student account registered: {full_name} ({department}). Awaiting IT Staff / Administrator approval.")
+                                f"New student account registered: {full_name} ({department}, {year_level}, {email}). Awaiting IT Staff / Administrator approval.")
 
                 self.send_json({
                     "success": True,
@@ -1032,6 +1252,12 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                 self.send_error_json("Unauthorized: Administrator privilege required to modify RBAC policy", 403)
                 return
 
+            # Support single account updates sent to roles/update as fallback
+            if body.get("username"):
+                if body.get("reset"):
+                    return self.handle_user_permissions_reset(current_user, body.get("username"))
+                return self.handle_user_permissions_update(current_user, body)
+
             role_name = body.get("role_name")
             if not role_name:
                 self.send_error_json("Missing role_name")
@@ -1066,6 +1292,27 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
 
             self.send_json({"success": True, "message": f"Granular permissions updated for role '{role_name}'"})
             return
+
+        elif path == "/api/rbac/user-permissions/update":
+            # Granular Single Account Enforcement (Enforce Role for Student on Single Accounts)
+            if not current_user or current_user["role"] not in ["Administrator"]:
+                log_audit_event("UNAUTHORIZED_ACCESS_ATTEMPT", current_user["username"] if current_user else "Anon", "Forbidden", "Denied unauthorized single-account RBAC policy change attempt")
+                self.send_error_json("Unauthorized: Administrator privilege required to modify single-account permissions", 403)
+                return
+
+            return self.handle_user_permissions_update(current_user, body)
+
+        elif path == "/api/rbac/user-permissions/reset" or path == "/api/rbac/roles/reset":
+            if not current_user or current_user["role"] not in ["Administrator"]:
+                self.send_error_json("Unauthorized", 403)
+                return
+
+            username = body.get("username")
+            if not username:
+                self.send_error_json("Missing target username")
+                return
+
+            return self.handle_user_permissions_reset(current_user, username)
 
         # ---------------------------------------------------------
         # Process 2.0: Identity Directory Manager (Outcome 1: Automated Account Management)
@@ -1296,6 +1543,14 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/tickets/create":
             if not current_user:
                 self.send_error_json("Authentication required to submit ticket", 401)
+                return
+
+            # Enforce single account & role RBAC permissions
+            perms = current_user.get("permissions", {})
+            if perms and perms.get("can_submit_tickets") == 0:
+                log_audit_event("UNAUTHORIZED_ACCESS_ATTEMPT", current_user["username"], current_user["role"],
+                                f"Account '{current_user['username']}' attempted to submit ticket but has been denied by RBAC policy")
+                self.send_error_json("Permission Denied: Your account is restricted from submitting tickets by Administrator RBAC policy.", 403)
                 return
 
             title = body.get("title", "").strip()
@@ -1697,7 +1952,7 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
             hostname = body.get("hostname", "").strip() or "UNKNOWN-HOST"
             mac_address = body.get("mac_address", "00:00:00:00:00:00")
             ip_address = body.get("ip_address", self.client_address[0])
-            student_username = body.get("student_username", "alex.student").strip()
+            student_username = body.get("student_username", "").strip()
             os_platform = body.get("os_platform", "Windows")
             
             cpu_load = float(body.get("cpu_load", 0.0))
@@ -1708,6 +1963,37 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
             disk_total_gb = float(body.get("disk_total_gb", 0.0))
             disk_usage_pct = float(body.get("disk_usage_pct", 0.0))
             now_iso = datetime.now().isoformat()
+
+            # Dynamically resolve active student session or recent student login
+            resolved_student = None
+            try:
+                with get_db_connection(USER_ROLES_DB_PATH) as u_conn:
+                    u_cursor = u_conn.cursor()
+                    u_cursor.execute("""
+                        SELECT username FROM sessions 
+                        WHERE role = 'Student' AND expires_at > ?
+                        ORDER BY created_at DESC LIMIT 1
+                    """, (now_iso,))
+                    act_sess = u_cursor.fetchone()
+                    if act_sess:
+                        resolved_student = act_sess["username"]
+                    else:
+                        u_cursor.execute("""
+                            SELECT username FROM users 
+                            WHERE role = 'Student' AND last_login IS NOT NULL
+                            ORDER BY last_login DESC LIMIT 1
+                        """)
+                        recent_u = u_cursor.fetchone()
+                        if recent_u:
+                            resolved_student = recent_u["username"]
+            except Exception:
+                pass
+
+            if resolved_student and (not student_username or student_username in ("alex.student", "UNKNOWN", "")):
+                student_username = resolved_student
+
+            if not student_username:
+                student_username = "alex.student"
 
             print(f"[TELEMETRY AGENT] Heartbeat from '{hostname}' (Student: {student_username}) | CPU: {cpu_load:.1f}% | RAM: {ram_usage_pct:.1f}% | Disk: {disk_usage_pct:.1f}%")
 
@@ -1723,7 +2009,7 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                     ON CONFLICT(hostname) DO UPDATE SET
                         mac_address=excluded.mac_address,
                         ip_address=excluded.ip_address,
-                        student_username=COALESCE(excluded.student_username, student_pc_telemetry.student_username),
+                        student_username=excluded.student_username,
                         os_platform=excluded.os_platform,
                         cpu_load=excluded.cpu_load,
                         ram_used_mb=excluded.ram_used_mb,
@@ -1750,8 +2036,37 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_json({
                 "success": True,
                 "message": f"Telemetry heartbeat recorded for '{hostname}'",
+                "student_username": student_username,
                 "timestamp": now_iso
             })
+            return
+
+        # ---------------------------------------------------------
+        # Dynamic Workstation Binding (When student opens dashboard)
+        # ---------------------------------------------------------
+        elif path == "/api/telemetry/bind-student":
+            if not current_user:
+                self.send_error_json("Unauthorized", 401)
+                return
+            username = current_user.get("username", "").strip()
+            client_ip = self.client_address[0]
+            with get_db_connection(AUDIT_TICKET_DB_PATH) as conn:
+                cursor = conn.cursor()
+                if client_ip in ("127.0.0.1", "localhost", "::1"):
+                    cursor.execute("""
+                        UPDATE student_pc_telemetry
+                        SET student_username = ?, last_heartbeat = ?, status = 'ONLINE'
+                        WHERE ip_address IN ('127.0.0.1', 'localhost', '::1')
+                           OR hostname = ?
+                    """, (username, datetime.now().isoformat(), socket.gethostname()))
+                else:
+                    cursor.execute("""
+                        UPDATE student_pc_telemetry
+                        SET student_username = ?, last_heartbeat = ?, status = 'ONLINE'
+                        WHERE ip_address = ?
+                    """, (username, datetime.now().isoformat(), client_ip))
+                conn.commit()
+            self.send_json({"success": True, "student_username": username})
             return
 
         # ---------------------------------------------------------
@@ -1885,11 +2200,22 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
         except Exception as e:
             self.send_error_json(f"Error serving file: {str(e)}", 500)
 
+class ReusableThreadingServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
 def run_server(host=None, port=PORT):
     init_databases()
     bind_host = host or os.environ.get("SYSAD_HOST", "0.0.0.0")
     server_address = (bind_host, port)
-    httpd = http.server.ThreadingHTTPServer(server_address, SysadRequestHandler)
+    try:
+        httpd = ReusableThreadingServer(server_address, SysadRequestHandler)
+    except OSError as e:
+        print(f"\n[ERROR] Could not bind to {bind_host}:{port} -> {e}")
+        print("Another process may already be using port 8000.")
+        print("Please close any other command prompt running app.py and try again.\n")
+        raise e
+
     print(f"============================================================")
     print(f" Centralized Portal (SYSAD System) running at:")
     print(f" http://127.0.0.1:{port}")

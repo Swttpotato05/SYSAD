@@ -21,7 +21,7 @@ module.exports = {
       env: {
         SYSAD_SERVER_HOST: process.env.SYSAD_SERVER_HOST || "127.0.0.1",
         SYSAD_SERVER_PORT: process.env.SYSAD_SERVER_PORT || "8000",
-        STUDENT_USER: process.env.STUDENT_USER || "alex.student",
+        STUDENT_USER: process.env.STUDENT_USER || process.env.USERNAME || "alex.student",
         NODE_ENV: "production"
       },
       error_file: "./logs/err.log",

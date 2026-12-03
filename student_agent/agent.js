@@ -16,7 +16,7 @@ const SERVER_HOST = process.env.SYSAD_SERVER_HOST || '127.0.0.1';
 const SERVER_PORT = process.env.SYSAD_SERVER_PORT || 8000;
 const REPORT_PATH = '/api/telemetry/report';
 const INTERVAL_MS = 5000;
-const STUDENT_USERNAME = process.env.STUDENT_USER || 'alex.student';
+const STUDENT_USERNAME = process.env.STUDENT_USER || process.env.USERNAME || 'alex.student';
 
 // Try loading systeminformation package as specified in requirements
 let si = null;
@@ -122,8 +122,10 @@ async function collectMetrics() {
     ramUsedMb = parseFloat((usedMem / (1024 * 1024)).toFixed(1));
     ramUsagePct = parseFloat(((usedMem / totalMem) * 100).toFixed(1));
     cpuLoad = calculateNativeCpuLoad();
+  }
 
-    // Storage via native fs.statfsSync
+  // Ensure storage metrics are calculated if si returned 0
+  if (diskTotalGb === 0) {
     try {
       const rootPath = process.platform === 'win32' ? 'C:\\' : '/';
       const stat = fs.statfsSync(rootPath);

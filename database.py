@@ -62,6 +62,25 @@ def init_databases():
             )
         """)
 
+        # Single-Account Custom Permissions (Per-User Granular Overrides)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS user_permissions (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT UNIQUE NOT NULL,
+                can_submit_tickets INTEGER DEFAULT 1,
+                can_view_own_tickets INTEGER DEFAULT 1,
+                can_manage_users INTEGER DEFAULT 0,
+                can_triage_tickets INTEGER DEFAULT 0,
+                can_view_telemetry INTEGER DEFAULT 0,
+                can_manage_backups INTEGER DEFAULT 0,
+                can_manage_patches INTEGER DEFAULT 0,
+                can_manage_firewall INTEGER DEFAULT 0,
+                can_view_audit_logs INTEGER DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+            )
+        """)
+
         # Users Table with Lifecycle & Credential Rotation (Outcome 1 & 3)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS users (
@@ -73,6 +92,7 @@ def init_databases():
                 role TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'Active', -- Active, Aging, Suspended
                 department TEXT DEFAULT 'General',
+                year_level TEXT DEFAULT '1st Year',
                 last_login TEXT,
                 created_at TEXT NOT NULL,
                 password_changed_at TEXT,
@@ -82,11 +102,13 @@ def init_databases():
             )
         """)
 
-        # Ensure failed_attempts column exists on existing databases
+        # Ensure failed_attempts and year_level columns exist on existing databases
         cursor.execute("PRAGMA table_info(users)")
         user_cols = [c[1] for c in cursor.fetchall()]
         if "failed_attempts" not in user_cols:
             cursor.execute("ALTER TABLE users ADD COLUMN failed_attempts INTEGER DEFAULT 0")
+        if "year_level" not in user_cols:
+            cursor.execute("ALTER TABLE users ADD COLUMN year_level TEXT DEFAULT '1st Year'")
 
         # Active Session Tokens for RBAC Policy Engine
         cursor.execute("""

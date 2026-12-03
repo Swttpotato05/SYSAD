@@ -18,7 +18,7 @@ SERVER_HOST = os.environ.get("SYSAD_SERVER_HOST", "127.0.0.1")
 SERVER_PORT = int(os.environ.get("SYSAD_SERVER_PORT", "8000"))
 REPORT_URL = f"http://{SERVER_HOST}:{SERVER_PORT}/api/telemetry/report"
 INTERVAL_SECONDS = 5
-STUDENT_USERNAME = os.environ.get("STUDENT_USER", "alex.student")
+STUDENT_USERNAME = os.environ.get("STUDENT_USER") or os.environ.get("USERNAME") or "alex.student"
 
 try:
     import psutil
