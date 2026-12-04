@@ -249,7 +249,6 @@
                   <option value="Software">Canvas LMS / Software</option>
                   <option value="Hardware">Computer Lab Workstation</option>
                   <option value="Account">Student Email & Account</option>
-                  <option value="Facility">Dormitory Tech Equipment</option>
                 </select>
               </div>
 
@@ -296,19 +295,6 @@
         </div>
 
       </div>
-
-      <section class="card" style="margin-bottom:1.5rem;">
-        <div class="card-header"><div class="card-title">Campus Web Filter Test</div></div>
-        <div class="form-group">
-          <label for="web-filter-input">Website or domain</label>
-          <input id="web-filter-input" type="text" placeholder="roblox.com" spellcheck="false">
-        </div>
-        <div style="display:flex; gap:0.5rem; flex-wrap:wrap;">
-          <button type="button" class="btn btn-primary btn-sm" onclick="testWebFilterAccess()">Test in Portal</button>
-          <button type="button" class="btn btn-secondary btn-sm" onclick="openInExternalBrowser()">Open Gateway Page</button>
-        </div>
-        <div id="web-filter-result" style="display:none; margin-top:0.75rem;" aria-live="polite"></div>
-      </section>
 
       <!-- Student Workstation Telemetry Agent Status -->
       <div class="card" style="margin-bottom: 1.5rem; border-left: 4px solid var(--accent-purple);">
@@ -1213,46 +1199,6 @@
     </div>
   </div>
 
-  <!-- Modal: Security Violation Warning (Web Filter Blocked) -->
-  <div id="modal-security-block" class="modal-overlay">
-    <div class="modal-box" style="border: 2px solid var(--accent-rose); box-shadow: 0 0 30px rgba(244, 63, 94, 0.4); max-width: 540px;">
-      <div class="card-header" style="margin-bottom:1rem; border-bottom: 1px solid rgba(244, 63, 94, 0.3); padding-bottom: 0.75rem;">
-        <div class="card-title" style="color:var(--accent-rose); font-size:1.15rem; font-weight:700;">
-          Access Denied: Forbidden Website Blocked
-        </div>
-        <button class="btn btn-secondary btn-sm" onclick="closeModal('modal-security-block')">✕</button>
-      </div>
-
-      <div style="display:flex; flex-direction:column; gap:0.9rem; font-size:0.85rem;">
-        <div style="background:rgba(244, 63, 94, 0.12); border-left:4px solid var(--accent-rose); padding:0.9rem; border-radius:var(--radius-sm);">
-          <strong style="color:var(--accent-rose); font-size:0.95rem; display:block; margin-bottom:0.3rem;">
-            Security Policy Violation (HTTP 403 Forbidden)
-          </strong>
-          <span id="modal-sec-message" style="color:var(--text-main); font-size:0.85rem; line-height:1.4;"></span>
-        </div>
-
-        <div style="background:#0a0f1d; padding:0.9rem; border-radius:var(--radius-sm); border:1px solid var(--border-color); display:flex; flex-direction:column; gap:0.5rem; font-size:0.82rem;">
-          <div><span style="color:var(--text-muted);">Attempted Target:</span> <code id="modal-sec-url" style="color:var(--accent-cyan); font-weight:700; word-break:break-all;"></code></div>
-          <div><span style="color:var(--text-muted);">Violation Category:</span> <strong id="modal-sec-category" style="color:var(--accent-rose);"></strong></div>
-          <div><span style="color:var(--text-muted);">Firewall Enforced Rule:</span> <span id="modal-sec-rule" style="color:var(--text-main); font-family:monospace;">FW-RULE-06 (Deny Outbound Prohibited Protocols)</span></div>
-          <div><span style="color:var(--text-muted);">Governing Policy:</span> <span>Campus Network Acceptable Use Policy § 4.2</span></div>
-          <div style="display:flex; align-items:center; gap:0.5rem; margin-top:0.25rem;">
-            <span style="color:var(--text-muted);">Action Taken:</span> 
-            <span class="badge badge-critical">CONNECTION TERMINATED & PACKET DROPPED</span>
-          </div>
-        </div>
-
-        <div style="background:#060a14; border:1px solid rgba(244, 63, 94, 0.25); border-radius:var(--radius-sm); padding:0.75rem; font-size:0.75rem; color:#fca5a5; line-height:1.4;">
-          <strong>Security Notice:</strong> This unauthorized access attempt has been permanently logged in the central Security Audit Log DB and transmitted in real-time to Campus IT Staff and System Administrators for investigation.
-        </div>
-
-        <div style="display:flex; justify-content:flex-end; margin-top:0.4rem;">
-          <button class="btn btn-primary" onclick="closeModal('modal-security-block')">Acknowledge & Dismiss</button>
-        </div>
-      </div>
-    </div>
-  </div>
-
   <!-- Modal: Student Security Incident Ledger -->
   <div id="modal-student-incidents" class="modal-overlay">
     <div class="modal-box" style="max-width: 820px; border-top: 3px solid var(--accent-rose);">
@@ -1440,6 +1386,6 @@
   <!-- Toast Notification Container -->
   <div id="toast-container"></div>
 
-  <script src="/static/js/app.js?v=20261204d"></script>
+  <script src="/static/js/app.js?v=20261204f"></script>
 </body>
 </html>

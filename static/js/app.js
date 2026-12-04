@@ -1844,7 +1844,7 @@ async function saveForbiddenUrlChange(action, body) {
 async function saveAndSyncWebsiteRules() {
   if (websiteRuleWrites || websiteRuleSyncing) return;
   if (!['http://127.0.0.1:8000', 'http://localhost:8000'].includes(location.origin)) {
-    showToast('Rules are saved. Open the local SYSAD portal in the browser with the extension to sync now.', 'warning');
+    showToast('Rules are saved. Open SYSAD Web Filter in this browser and click Sync rules now.', 'info');
     return;
   }
 
@@ -1989,83 +1989,6 @@ async function deleteForbiddenUrl(id, domain) {
   } catch (err) {}
 }
 
-// Campus Web Filter & Security Inspector
-function openInExternalBrowser(customUrl) {
-  const input = document.getElementById('web-filter-input');
-  const url = customUrl || input?.value.trim();
-  if (!url) {
-    showToast('Enter a website or domain to open the gateway page.', 'warning');
-    return;
-  }
-  const target = `/gateway?url=${encodeURIComponent(url)}`;
-  window.open(target, '_blank', 'noopener');
-}
-
-async function testWebFilterAccess() {
-  const input = document.getElementById('web-filter-input');
-  const resultDiv = document.getElementById('web-filter-result');
-  if (!input || !resultDiv) return;
-
-  const url = input.value.trim();
-  if (!url) {
-    showToast('Please enter a website URL or domain to test', 'warning');
-    return;
-  }
-
-  try {
-    const res = await apiCall('/api/network/web-filter-check', 'POST', { url });
-    resultDiv.style.display = 'block';
-
-    if (res.blocked) {
-      resultDiv.innerHTML = `
-        <div style="background: rgba(244, 63, 94, 0.12); border: 1px solid var(--accent-rose); border-radius: var(--radius-sm); padding: 1rem;">
-          <div style="display:flex; justify-content:space-between; align-items:center;">
-            <strong style="color:var(--accent-rose); font-size:0.95rem;">403 Forbidden: Access Blocked by Campus Network Gateway</strong>
-            <span class="badge badge-critical">REQUEST BLOCKED</span>
-          </div>
-          <div style="font-size:0.85rem; margin-top:0.4rem; color:var(--text-main);">${escapeHtml(res.message)}</div>
-          <div style="font-size:0.75rem; color:var(--text-muted); margin-top:0.5rem; display:flex; gap:1.25rem; flex-wrap:wrap;">
-            <span><strong>Target:</strong> ${escapeHtml(res.url)}</span>
-            <span><strong>Violation:</strong> ${escapeHtml(res.category)}</span>
-            <span><strong>Enforced Rule:</strong> ${escapeHtml(res.policy_rule)}</span>
-            <span><strong>Audit Status:</strong> Logged to Security DB</span>
-          </div>
-        </div>
-      `;
-
-      // Automatically trigger High-Priority Security Violation Modal Dialog
-      const secMsg = document.getElementById('modal-sec-message');
-      const secUrl = document.getElementById('modal-sec-url');
-      const secCat = document.getElementById('modal-sec-category');
-      const secRule = document.getElementById('modal-sec-rule');
-      const secModal = document.getElementById('modal-security-block');
-
-      if (secMsg) secMsg.innerText = res.message;
-      if (secUrl) secUrl.innerText = res.url;
-      if (secCat) secCat.innerText = res.category;
-      if (secRule) secRule.innerText = res.policy_rule;
-      if (secModal) secModal.classList.add('open');
-
-      showToast(`Access Denied (403): '${url}' is blocked by campus firewall!`, 'error');
-      await loadStudentViolations();
-    } else {
-      resultDiv.innerHTML = `
-        <div style="background: rgba(16, 185, 129, 0.12); border: 1px solid var(--accent-green); border-radius: var(--radius-sm); padding: 1rem;">
-          <div style="display:flex; justify-content:space-between; align-items:center;">
-            <strong style="color:var(--accent-green); font-size:0.95rem;">200 OK: Destination Permitted</strong>
-            <span class="badge badge-active">ALLOWED</span>
-          </div>
-          <div style="font-size:0.85rem; margin-top:0.4rem; color:var(--text-main);">${escapeHtml(res.message)}</div>
-          <div style="font-size:0.75rem; color:var(--text-muted); margin-top:0.5rem;">
-            <span><strong>Category:</strong> ${escapeHtml(res.category)}</span> • <span><strong>Rule:</strong> ${escapeHtml(res.policy_rule)}</span>
-          </div>
-        </div>
-      `;
-      showToast(`Connection permitted to '${url}'`, 'success');
-    }
-  } catch (err) {}
-}
-
 // -------------------------------------------------------------
 // Helper Utilities
 // -------------------------------------------------------------
@@ -2106,19 +2029,6 @@ function escapeHtml(text) {
   div.innerText = text;
   return div.innerHTML;
 }
-
-// Enter-key trigger for Web Filter Inspector
-document.addEventListener('DOMContentLoaded', () => {
-  const filterInput = document.getElementById('web-filter-input');
-  if (filterInput) {
-    filterInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        testWebFilterAccess();
-      }
-    });
-  }
-});
 
 // -------------------------------------------------------------
 // ACTIVE SESSIONS & TOKEN GOVERNANCE (OUTCOME 3)

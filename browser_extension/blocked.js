@@ -17,6 +17,7 @@ async function reportBlock() {
   matchedRule.textContent = `Website rule #${rule}`;
   try {
     const result = await chrome.runtime.sendMessage({ type: 'blocked', hostname, rule });
+    if (result?.serverOrigin) document.getElementById('return-to-portal').href = result.serverOrigin + '/';
     category.textContent = result?.category || 'Unavailable';
     incidentId.textContent = result?.incident || 'Unavailable';
     if (result?.policy_rule) {

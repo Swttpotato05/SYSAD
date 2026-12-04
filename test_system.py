@@ -196,7 +196,22 @@ def run_tests(base_url):
     request("/api/auth/password-update", "POST", {
         "old_password": "student123", "new_password": "Different123"
     }, rotation["token"])
-    assert not request("/api/auth/session", token=rotation["token"])["user"]["must_rotate_password"]
+    user = request("/api/auth/session", token=rotation["token"])["user"]
+    assert user["status"] == "Active" and not user["must_rotate_password"]
+
+    from database import AUDIT_TICKET_DB_PATH, BACKUP_DIR, USER_ROLES_DB_PATH, get_db_connection
+    from pathlib import Path
+
+    request("/api/directory/lifecycle-status", "POST", {"user_id": user["user_id"], "status": "Aging"}, staff)
+    assert not request("/api/auth/session", token=rotation["token"])["authenticated"]
+    with get_db_connection(USER_ROLES_DB_PATH) as conn:
+        row = conn.execute("SELECT must_rotate_password FROM users WHERE id = ?", (user["user_id"],)).fetchone()
+        assert row["must_rotate_password"] == 1
+        # Legacy manually aged rows can have the status set without the rotation flag.
+        conn.execute("UPDATE users SET must_rotate_password = 0 WHERE id = ?", (user["user_id"],))
+    aging_login = request("/api/auth/login", "POST", {"username": "kevin.aging", "password": "Different123"})
+    assert aging_login["requires_credential_rotation"]
+    request("/api/tickets", token=aging_login["token"], expected_status=403)
 
     print("\n--- Testing forgot-password recovery ---")
     accounts = request("/api/directory/users?search=noah.williams", token=staff)["users"]
@@ -205,6 +220,7 @@ def run_tests(base_url):
     reset_path = "/api/directory/issue-password-reset"
     recover_path = "/api/auth/reset-password"
     reset_credentials = {"username": "noah.williams", "password": "student123"}
+    request("/api/directory/lifecycle-status", "POST", {"user_id": reset_user_id, "status": "Aging"}, staff)
     original = request("/api/auth/login", "POST", reset_credentials)["token"]
     request(reset_path, "POST", reset_target, expected_status=403)
     request(reset_path, "POST", reset_target, token=original, expected_status=403)
@@ -215,9 +231,6 @@ def run_tests(base_url):
     with patch("app.secrets.randbelow", return_value=73):
         expired_code = request(reset_path, "POST", reset_target, token=staff)["code"]
     assert expired_code == "000073"
-
-    from database import AUDIT_TICKET_DB_PATH, BACKUP_DIR, USER_ROLES_DB_PATH, get_db_connection
-    from pathlib import Path
 
     with get_db_connection(USER_ROLES_DB_PATH) as conn:
         conn.execute("UPDATE password_reset_codes SET expires_at = ? WHERE user_id = ?",
@@ -238,9 +251,10 @@ def run_tests(base_url):
     request(recover_path, "POST", {**recovery, "code": new_code}, expected_status=400)
     assert not request("/api/auth/session", token=original)["authenticated"]
     request("/api/auth/login", "POST", reset_credentials, expected_status=401)
-    assert request("/api/auth/login", "POST", {
+    recovered = request("/api/auth/login", "POST", {
         **reset_credentials, "password": recovery["new_password"]
-    })["success"]
+    })
+    assert recovered["user"]["status"] == "Active" and not recovered["requires_credential_rotation"]
 
     print("\n--- 7. Testing gateway policy, telemetry delivery, and recovery ---")
     created = request("/api/network/forbidden-urls/create", "POST", {
@@ -260,15 +274,18 @@ def run_tests(base_url):
     assert request(path, "POST", {"url": "https://www.restricted.example/"}, student_token)["blocked"]
     from app import BROWSER_BLOCK_PATH, BROWSER_EXTENSION_ID, BROWSER_EXTENSION_ORIGIN, BROWSER_RULES_PATH
 
-    def extension_request(endpoint, data=None, origin=BROWSER_EXTENSION_ORIGIN, token=student_token):
+    def extension_request(endpoint, data=None, origin=BROWSER_EXTENSION_ORIGIN, token=student_token,
+                          extra_headers=None, method=None):
         headers = {
             "Origin": origin, "X-SYSAD-Extension": BROWSER_EXTENSION_ID,
             "Content-Type": "application/json",
         }
         if token:
             headers["Authorization"] = f"Bearer {token}"
+        headers.update(extra_headers or {})
         payload = json.dumps(data).encode("utf-8") if data else None
-        return urllib.request.urlopen(urllib.request.Request(base_url + endpoint, data=payload, headers=headers), timeout=5)
+        req = urllib.request.Request(base_url + endpoint, data=payload, headers=headers, method=method)
+        return urllib.request.urlopen(req, timeout=5)
 
     request(BROWSER_RULES_PATH, expected_status=403)
     try:
@@ -289,6 +306,31 @@ def run_tests(base_url):
         assert incident["account"] == {"username": "alex.student", "full_name": "Alex Vance"}
     with extension_request(BROWSER_BLOCK_PATH, block, token=None) as response:
         assert json.load(response)["account"] is None
+
+    # A LAN hostname takes the authenticated path even when this test runs on loopback.
+    from unittest.mock import patch
+    remote_headers = {"Host": f"192.168.100.25:{urllib.parse.urlsplit(base_url).port}"}
+    remote_key = "temporary-web-filter-test-key"
+    for configured_key, request_key in (("", remote_key), (remote_key, "wrong-key")):
+        with patch.dict(os.environ, {"SYSAD_EXTENSION_KEY": configured_key}):
+            try:
+                extension_request(BROWSER_RULES_PATH, extra_headers={
+                    **remote_headers, "X-SYSAD-Extension-Key": request_key,
+                })
+            except urllib.error.HTTPError as error:
+                with error:
+                    assert error.code == 403
+            else:
+                raise AssertionError("The server accepted a remote extension without a valid key")
+    with patch.dict(os.environ, {"SYSAD_EXTENSION_KEY": remote_key}):
+        with extension_request(BROWSER_RULES_PATH, extra_headers=remote_headers, method="OPTIONS") as response:
+            assert response.status == 204
+            assert "X-SYSAD-Extension-Key" in response.headers["Access-Control-Allow-Headers"]
+        authorized_headers = {**remote_headers, "X-SYSAD-Extension-Key": remote_key}
+        with extension_request(BROWSER_RULES_PATH, extra_headers=authorized_headers) as response:
+            assert {"id": rule["id"], "pattern": "restricted.example"} in json.load(response)["rules"]
+        with extension_request(BROWSER_BLOCK_PATH, block, extra_headers=authorized_headers) as response:
+            assert json.load(response)["incident"].startswith("SEC-INC-")
     violations = request("/api/network/user-violations", token=student_token)["violations"]
     assert any("SYSAD browser extension" in row["details"] and row["target"] == "www.restricted.example" for row in violations)
     server_url = urllib.parse.urlsplit(base_url)

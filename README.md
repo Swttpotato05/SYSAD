@@ -14,7 +14,7 @@ Open `http://127.0.0.1:8000` if the browser does not open automatically. This mo
 
 From another PowerShell window in the project folder, run `.\start_system.bat stop` to shut down the local server and its telemetry agent. Use the same command for the standard and demo profiles.
 
-1. Sign in as **Student** and report a Hardware or Network problem. Use **Campus Web Filter Test** with `roblox.com` to show the policy decision and incident notice.
+1. Sign in as **Student** and report a Hardware or Network problem. With **SYSAD Web Filter** synced and the rule active, open `https://www.roblox.com/` in the browser to show the block page and incident notice.
 2. Sign in as **IT Staff**, find the ticket in the ledger, and assign or resolve it. For onboarding, register a student from the sign-in page and approve them from the IT directory.
 3. Sign in as **Administrator**. Open **Roles and Permissions**, then **Reliability & Recovery** for measured hardware and snapshot backup. Use **Operations & Web Policy** to add or suspend a prohibited website rule and show the three active runtime security settings.
 4. To demonstrate mandatory password rotation, use the Aging Account below. Its password changes during that rehearsal. To demonstrate recovery, create a snapshot first and sign in again after restoring it.
@@ -106,13 +106,27 @@ The extension normally checks for active domain and hostname keyword rules about
 
 Starting SYSAD with the Windows launcher also writes `browser_extension/rules_snapshot.json` for the running profile. SYSAD refreshes this file when an administrator adds, edits, suspends, activates, or deletes a rule. The extension applies rules from the live portal.
 
+#### Connect an extension on a second PC
+
+1. On the server laptop, open PowerShell in the project folder and start SYSAD with:
+
+   ```powershell
+   $env:SYSAD_HOST = '0.0.0.0'
+   $env:SYSAD_EXTENSION_KEY = Read-Host 'Enter a private web filter key'
+   .\start_system.bat
+   ```
+
+   Use the regular launcher and scope TCP port 8000 to your trusted lab network. The web filter key is separate from `SYSAD_AGENT_KEY`. Use demo accounts on the HTTP lab connection.
+2. On the second PC, load or reload the updated extension. Open its popup, enter the laptop's SYSAD URL, such as `http://192.168.100.25:8000`, and enter the same web filter key. Click **Save server & sync**.
+3. Test a site on the active prohibited list. The second PC pauses blocking at the next check after the server stops and resumes after the server restarts with the same key. The extension popup's **Sync rules now** button checks immediately.
+
 #### Optional proxy browser demo
 
 1. Start SYSAD with `start_system.bat`.
 2. Run `test_edge_chrome_block.bat`. It opens a separate Edge or Chrome profile that uses the local SYSAD proxy, without changing the Windows proxy.
 3. Type a URL directly into that window's address bar. Check that an active prohibited domain is blocked, then try a permitted domain.
 
-The proxy forwards allowed HTTPS traffic with its original encryption. HTTPS decisions use the destination hostname and Edge displays its own connection error when the proxy denies the connection. The portal's **Open Gateway Page** button displays the detailed block page. The administrator can review blocked proxy requests in the audit log.
+The proxy forwards allowed HTTPS traffic with its original encryption. HTTPS decisions use the destination hostname and Edge displays its own connection error when the proxy denies the connection. Open `http://127.0.0.1:8000/gateway?url=roblox.com` to view the detailed gateway response directly. The administrator can review blocked proxy requests in the audit log.
 
 ### 2. Run the Verification Test Suite
 Both test commands use disposable databases. The HTTP suite starts its own loopback server.

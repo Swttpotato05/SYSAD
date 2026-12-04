@@ -8,6 +8,13 @@
 </head>
 <body class="popup">
   <h1>SYSAD Web Filter</h1>
+  <form id="server-form">
+    <label for="server-address">SYSAD server address</label>
+    <input id="server-address" type="url" placeholder="http://127.0.0.1:8000" autocomplete="off">
+    <label for="server-key">Web filter key</label>
+    <input id="server-key" type="password" placeholder="Required for a shared server" autocomplete="off">
+    <button type="submit" id="save-server">Save server &amp; sync</button>
+  </form>
   <p id="status" role="status">Checking rule status…</p>
   <button type="button" id="sync">Sync rules now</button>
 </body>

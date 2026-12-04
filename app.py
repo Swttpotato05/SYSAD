@@ -75,7 +75,7 @@ BROWSER_EXTENSION_HEADERS = {
     "Access-Control-Allow-Origin": BROWSER_EXTENSION_ORIGIN,
     "Access-Control-Allow-Credentials": "true",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, X-SYSAD-Extension",
+    "Access-Control-Allow-Headers": "Content-Type, X-SYSAD-Extension, X-SYSAD-Extension-Key",
     "Cache-Control": "no-store",
     "Vary": "Origin",
 }
@@ -190,6 +190,8 @@ def get_session_user(token: str, client_ip=None):
 
             user_data = dict(row)
             user_data.pop("client_is_local")
+            if user_data["status"] == "Aging":
+                user_data["must_rotate_password"] = 1
             # Check if there are single-account permission overrides (Single Account RBAC Enforcement)
             cursor.execute("SELECT * FROM user_permissions WHERE user_id = ?", (row["user_id"],))
             user_override = cursor.fetchone()
@@ -479,13 +481,18 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
     def allow_browser_extension(self, preflight=False):
         origin = self.headers.get("Origin")
         is_local = ipaddress.ip_address(self.client_address[0]).is_loopback and self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}"
+        remote_key = os.environ.get("SYSAD_EXTENSION_KEY")
         if preflight:
-            allowed = is_local and origin == BROWSER_EXTENSION_ORIGIN
+            allowed = (is_local or bool(remote_key)) and origin == BROWSER_EXTENSION_ORIGIN
         else:
-            allowed = (is_local and origin in (None, BROWSER_EXTENSION_ORIGIN)
+            provided_key = self.headers.get("X-SYSAD-Extension-Key", "")
+            authorized = is_local or bool(remote_key and hmac.compare_digest(
+                provided_key.encode("utf-8"), remote_key.encode("utf-8")
+            ))
+            allowed = (authorized and origin in (None, BROWSER_EXTENSION_ORIGIN)
                        and self.headers.get("X-SYSAD-Extension") == BROWSER_EXTENSION_ID)
         if not allowed:
-            self.send_json({"error": "The local SYSAD browser extension is required."}, 403,
+            self.send_json({"error": "SYSAD rejected the extension connection. Check the server address and web filter key."}, 403,
                            headers=BROWSER_EXTENSION_HEADERS)
         return allowed
 
@@ -678,7 +685,8 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
         # Campus Security Gateway & Web Filter (External Browser Inspection)
         # ---------------------------------------------------------
         host_header = self.headers.get("Host", "").split(":")[0].lower().strip()
-        local_hosts = {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
+        # A wildcard listener still has a concrete destination on each accepted connection.
+        local_hosts = {"localhost", "127.0.0.1", "0.0.0.0", "::1", self.connection.getsockname()[0]}
 
         # Check if URL path is direct domain navigation (e.g. localhost:8000/youtube.com or /roblox.com)
         clean_path = path.lstrip('/')
@@ -1472,7 +1480,10 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                 expires_str = (now + timedelta(minutes=timeout_mins)).isoformat()
                 rotation_cutoff = (now - timedelta(days=rotation_days)).isoformat()
                 password_date = user_row["password_changed_at"] or user_row["created_at"]
-                rotation_notice = bool(user_row["must_rotate_password"] or password_date < rotation_cutoff)
+                rotation_notice = (
+                    user_row["status"] == "Aging" or bool(user_row["must_rotate_password"])
+                    or password_date < rotation_cutoff
+                )
 
                 cursor.execute("""
                     INSERT INTO sessions (token, user_id, username, role, created_at, expires_at, client_is_local)
@@ -1607,7 +1618,8 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
 
                 conn.execute("""
                     UPDATE users SET password_hash = ?, password_changed_at = ?,
-                                     must_rotate_password = 0, failed_attempts = 0
+                                     must_rotate_password = 0, failed_attempts = 0,
+                                     status = CASE WHEN status = 'Aging' THEN 'Active' ELSE status END
                     WHERE id = ?
                 """, (new_hash, now, account["id"]))
                 conn.execute("DELETE FROM password_reset_codes WHERE user_id = ?", (account["id"],))
@@ -1882,6 +1894,8 @@ class SysadRequestHandler(http.server.BaseHTTPRequestHandler):
                     return
                 if new_status == "Active":
                     cursor.execute("UPDATE users SET status = ?, failed_attempts = 0 WHERE id = ?", (new_status, user_id))
+                elif new_status == "Aging":
+                    cursor.execute("UPDATE users SET status = ?, must_rotate_password = 1 WHERE id = ?", (new_status, user_id))
                 else:
                     cursor.execute("UPDATE users SET status = ? WHERE id = ?", (new_status, user_id))
                 
